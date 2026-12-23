@@ -1,0 +1,38 @@
+{
+  "name": "shared-agent-memory",
+  "version": "0.1.0",
+  "description": "Shared Cross-Agent L0/L1/L2 Memory System (memoryd + MCP server + passive harvesters) for Pi, GitHub Copilot, Claude Code, Codex, and Antigravity.",
+  "type": "module",
+  "bin": {
+    "agent-mem": "./dist/packages/cli/index.js"
+  },
+  "exports": {
+    ".": "./dist/packages/core/index.js",
+    "./core": "./dist/packages/core/index.js",
+    "./daemon": "./dist/packages/daemon/index.js",
+    "./harvesters": "./dist/packages/harvesters/index.js"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json && chmod +x dist/packages/cli/index.js",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "start": "node dist/packages/cli/index.js start",
+    "cli": "tsx packages/cli/index.ts"
+  },
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.3",
+    "pg": "^8.16.0",
+    "zod": "^3.25.76"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "@types/pg": "^8.15.0",
+    "tsx": "^4.20.0",
+    "typescript": "^5.8.3",
+    "vitest": "^3.2.0"
+  }
+}

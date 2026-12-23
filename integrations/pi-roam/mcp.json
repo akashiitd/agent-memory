@@ -1,0 +1,7 @@
+{
+  "mcpServers": {
+    "shared_memory": {
+      "url": "http://127.0.0.1:4789/mcp"
+    }
+  }
+}

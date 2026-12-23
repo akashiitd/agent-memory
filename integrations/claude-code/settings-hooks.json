@@ -1,0 +1,20 @@
+{
+  "mcpServers": {
+    "shared_memory": {
+      "type": "http",
+      "url": "http://127.0.0.1:4789/mcp"
+    }
+  },
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "agent-mem l0 --cwd \"$PWD\" --daemon-url http://127.0.0.1:4789"
+          }
+        ]
+      }
+    ]
+  }
+}
