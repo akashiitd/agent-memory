@@ -1,6 +1,11 @@
 import pg from "pg";
+import { computeAlgorithmRankScore, computeNextAlgorithmStatus } from "./algo-fitness.js";
 import { redactEvent } from "./redactor.js";
-import { enforceSqlResultBudget, validateReadOnlySql } from "./sql-guard.js";
+import {
+  applyWatermarkClamping,
+  enforceSqlResultBudget,
+  validateReadOnlySql,
+} from "./sql-guard.js";
 import type {
   GetHotCacheParams,
   GetIndexParams,
@@ -9,12 +14,21 @@ import type {
   MemoryStore,
   ReadOnlySqlParams,
   ReadRangeParams,
+  SaveAlgorithmInput,
+  SearchAlgorithmsParams,
   SearchParams,
   StoreStats,
+  VectorSearchParams,
 } from "./store.js";
 import type {
+  AlgorithmFeedback,
+  AlgorithmRunRecord,
+  AlgorithmScopeType,
+  AlgorithmStatus,
   CanonicalEvent,
+  EpisodeSearchHit,
   EpisodeSummary,
+  EpisodeVectorHit,
   ErrorResolution,
   EventType,
   FileHistoryEntry,
@@ -22,12 +36,22 @@ import type {
   HotCacheEntry,
   HotCacheStatus,
   HotCacheUpsert,
+  RetrievalAlgorithm,
   ScopeType,
   SearchHit,
   SqlQueryResult,
   TrustLevel,
+  VectorSearchHit,
   Visibility,
 } from "./types.js";
+import {
+  bufferToFloat32,
+  cosineSimilarity,
+  float32ToBuffer,
+  float32ToPgVectorLiteral,
+  normalizeVector,
+  recencyWeightedScore,
+} from "./vectors.js";
 
 export const POSTGRES_SCHEMA_SQL = `
 CREATE EXTENSION IF NOT EXISTS pg_trgm;
@@ -158,6 +182,109 @@ CREATE TABLE IF NOT EXISTS harvester_checkpoints (
   last_mtime_ms BIGINT NOT NULL DEFAULT 0,
   updated_at    TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+-- ============================================================
+-- PART 2A: VECTOR INDEXES (BYTEA baseline + optional pgvector)
+-- ============================================================
+
+CREATE TABLE IF NOT EXISTS events_vec (
+  seq         BIGINT PRIMARY KEY REFERENCES events(seq) ON DELETE CASCADE,
+  model       TEXT NOT NULL,
+  dim         INTEGER NOT NULL,
+  vector_blob BYTEA NOT NULL,
+  updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS episodes_vec (
+  episode_id  BIGINT PRIMARY KEY REFERENCES episode_summaries(episode_id) ON DELETE CASCADE,
+  model       TEXT NOT NULL,
+  dim         INTEGER NOT NULL,
+  vector_blob BYTEA NOT NULL,
+  updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- ============================================================
+-- PART 2B: STRANGE LOOP — RETRIEVAL ALGORITHM MEMORY (L1.5)
+-- ============================================================
+
+CREATE TABLE IF NOT EXISTS retrieval_algorithms (
+  algo_id             BIGSERIAL PRIMARY KEY,
+  slug                TEXT NOT NULL,
+  version             INTEGER NOT NULL DEFAULT 1,
+  parent_algo_id      BIGINT REFERENCES retrieval_algorithms(algo_id),
+  scope_type          TEXT NOT NULL DEFAULT 'global',
+  scope_id            TEXT NOT NULL DEFAULT 'global',
+  title               TEXT NOT NULL,
+  intent_description  TEXT NOT NULL,
+  trigger_tags        TEXT[] NOT NULL DEFAULT '{}',
+  params_schema       JSONB NOT NULL DEFAULT '{}'::jsonb,
+  code                TEXT NOT NULL,
+  author_agent_id     TEXT NOT NULL,
+  origin_seqs         BIGINT[] NOT NULL DEFAULT '{}',
+  status              TEXT NOT NULL DEFAULT 'candidate',
+  run_count           INTEGER NOT NULL DEFAULT 0,
+  helped_count        INTEGER NOT NULL DEFAULT 0,
+  missed_count        INTEGER NOT NULL DEFAULT 0,
+  error_count         INTEGER NOT NULL DEFAULT 0,
+  avg_duration_ms     DOUBLE PRECISION NOT NULL DEFAULT 0,
+  avg_subcalls        DOUBLE PRECISION NOT NULL DEFAULT 0,
+  avg_return_tokens   DOUBLE PRECISION NOT NULL DEFAULT 0,
+  avg_cost_usd        DOUBLE PRECISION NOT NULL DEFAULT 0,
+  fts_vec             TSVECTOR GENERATED ALWAYS AS (
+                        to_tsvector(
+                          'english',
+                          coalesce(slug, '') || ' ' || coalesce(title, '') || ' ' || coalesce(intent_description, '')
+                        )
+                      ) STORED,
+  created_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
+  UNIQUE(slug, version)
+);
+
+CREATE INDEX IF NOT EXISTS idx_algos_slug_status
+  ON retrieval_algorithms (slug, status, version DESC);
+CREATE INDEX IF NOT EXISTS idx_algos_scope_status
+  ON retrieval_algorithms (scope_type, scope_id, status, helped_count DESC);
+CREATE INDEX IF NOT EXISTS idx_algos_fts
+  ON retrieval_algorithms USING GIN (fts_vec);
+
+CREATE TABLE IF NOT EXISTS retrieval_algorithms_vec (
+  algo_id     BIGINT PRIMARY KEY REFERENCES retrieval_algorithms(algo_id) ON DELETE CASCADE,
+  model       TEXT NOT NULL,
+  dim         INTEGER NOT NULL,
+  vector_blob BYTEA NOT NULL,
+  updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS retrieval_algorithm_runs (
+  run_id              BIGSERIAL PRIMARY KEY,
+  algo_id             BIGINT NOT NULL REFERENCES retrieval_algorithms(algo_id) ON DELETE CASCADE,
+  caller_agent_id     TEXT NOT NULL,
+  repo_id             TEXT,
+  params              JSONB NOT NULL DEFAULT '{}'::jsonb,
+  watermark_seq       BIGINT NOT NULL,
+  status              TEXT NOT NULL,
+  error_message       TEXT,
+  duration_ms         INTEGER NOT NULL,
+  subcall_count       INTEGER NOT NULL DEFAULT 0,
+  off_context_tokens  INTEGER NOT NULL DEFAULT 0,
+  return_tokens       INTEGER NOT NULL DEFAULT 0,
+  estimated_cost_usd  DOUBLE PRECISION NOT NULL DEFAULT 0,
+  result_preview      TEXT,
+  feedback            TEXT,
+  feedback_note       TEXT,
+  ts                  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_algo_runs_algo ON retrieval_algorithm_runs (algo_id, ts DESC);
+CREATE INDEX IF NOT EXISTS idx_algo_runs_fb   ON retrieval_algorithm_runs (feedback, ts DESC);
+`;
+
+export const POSTGRES_PGVECTOR_SQL = `
+CREATE EXTENSION IF NOT EXISTS vector;
+ALTER TABLE events_vec ADD COLUMN IF NOT EXISTS embedding VECTOR;
+ALTER TABLE episodes_vec ADD COLUMN IF NOT EXISTS embedding VECTOR;
+ALTER TABLE retrieval_algorithms_vec ADD COLUMN IF NOT EXISTS embedding VECTOR;
 `;
 
 export const POSTGRES_RLS_SQL = `
@@ -169,7 +296,7 @@ BEGIN
 END
 $$;
 
-GRANT SELECT ON events, sessions, episode_summaries, file_history_index, error_resolutions, hot_cache TO agent_reader;
+GRANT SELECT ON events, sessions, episode_summaries, file_history_index, error_resolutions, hot_cache, events_vec, episodes_vec, retrieval_algorithms, retrieval_algorithms_vec, retrieval_algorithm_runs TO agent_reader;
 ALTER ROLE agent_reader SET statement_timeout = '3s';
 ALTER TABLE events ENABLE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS events_visibility ON events;
@@ -233,11 +360,74 @@ function mapPgEventRow(row: Record<string, unknown>): CanonicalEvent {
   };
 }
 
+function mapPgAlgorithmRow(row: Record<string, unknown>): RetrievalAlgorithm {
+  return {
+    algo_id: Number(row.algo_id),
+    slug: String(row.slug),
+    version: Number(row.version),
+    parent_algo_id: row.parent_algo_id == null ? null : Number(row.parent_algo_id),
+    scope_type: String(row.scope_type ?? "global") as AlgorithmScopeType,
+    scope_id: String(row.scope_id ?? "global"),
+    title: String(row.title),
+    intent_description: String(row.intent_description),
+    trigger_tags: Array.isArray(row.trigger_tags) ? row.trigger_tags.map(String) : [],
+    params_schema:
+      row.params_schema && typeof row.params_schema === "object"
+        ? (row.params_schema as Record<string, unknown>)
+        : {},
+    code: String(row.code),
+    author_agent_id: String(row.author_agent_id),
+    origin_seqs: Array.isArray(row.origin_seqs) ? row.origin_seqs.map(Number) : [],
+    status: String(row.status ?? "candidate") as AlgorithmStatus,
+    run_count: Number(row.run_count ?? 0),
+    helped_count: Number(row.helped_count ?? 0),
+    missed_count: Number(row.missed_count ?? 0),
+    error_count: Number(row.error_count ?? 0),
+    avg_duration_ms: Number(row.avg_duration_ms ?? 0),
+    avg_subcalls: Number(row.avg_subcalls ?? 0),
+    avg_return_tokens: Number(row.avg_return_tokens ?? 0),
+    avg_cost_usd: Number(row.avg_cost_usd ?? 0),
+    created_at: toIsoString(row.created_at),
+    updated_at: toIsoString(row.updated_at),
+  };
+}
+
+function mapPgAlgorithmRunRow(row: Record<string, unknown>): AlgorithmRunRecord {
+  return {
+    run_id: Number(row.run_id),
+    algo_id: Number(row.algo_id),
+    caller_agent_id: String(row.caller_agent_id),
+    repo_id: row.repo_id ? String(row.repo_id) : null,
+    params:
+      row.params && typeof row.params === "object"
+        ? (row.params as Record<string, unknown>)
+        : {},
+    watermark_seq: Number(row.watermark_seq),
+    status: String(row.status) as "ok" | "error" | "timeout",
+    error_message: row.error_message ? String(row.error_message) : null,
+    duration_ms: Number(row.duration_ms ?? 0),
+    subcall_count: Number(row.subcall_count ?? 0),
+    off_context_tokens: Number(row.off_context_tokens ?? 0),
+    return_tokens: Number(row.return_tokens ?? 0),
+    estimated_cost_usd: Number(row.estimated_cost_usd ?? 0),
+    result_preview: row.result_preview ? String(row.result_preview) : null,
+    feedback: (row.feedback ? String(row.feedback) : null) as AlgorithmFeedback | null,
+    feedback_note: row.feedback_note ? String(row.feedback_note) : null,
+    ts: toIsoString(row.ts),
+  };
+}
+
+function makePgSnippet(text: string, maxLen = 220): string {
+  const clean = text.replace(/\s+/g, " ").trim();
+  return clean.length > maxLen ? `${clean.slice(0, maxLen - 1)}…` : clean;
+}
+
 export class PostgresMemoryStore implements MemoryStore {
   private readonly pool: QueryablePool;
   private readonly ownsPool: boolean;
   private readonly readOnlyRole?: string;
   private readonly defaultUserId: string;
+  private pgvectorEnabled = false;
 
   constructor(options: PostgresMemoryStoreOptions) {
     if (options.pool) {
@@ -260,6 +450,13 @@ export class PostgresMemoryStore implements MemoryStore {
 
   async initialize(options?: { enableRls?: boolean }): Promise<void> {
     await this.pool.query(POSTGRES_SCHEMA_SQL);
+    try {
+      await this.pool.query(POSTGRES_PGVECTOR_SQL);
+      this.pgvectorEnabled = true;
+    } catch {
+      // Gracefully skip pgvector if extension is unavailable; BYTEA fallback stays active
+      this.pgvectorEnabled = false;
+    }
     if (options?.enableRls) {
       await this.pool.query(POSTGRES_RLS_SQL);
     }
@@ -377,7 +574,11 @@ export class PostgresMemoryStore implements MemoryStore {
 
   async readRange(params: ReadRangeParams): Promise<CanonicalEvent[]> {
     const limit = Math.max(1, Math.min(params.limit ?? 200, 1000));
-    const values: unknown[] = [params.fromSeq, params.toSeq];
+    const effectiveToSeq =
+      params.maxSeq !== undefined ? Math.min(params.toSeq, params.maxSeq) : params.toSeq;
+    if (effectiveToSeq < params.fromSeq) return [];
+
+    const values: unknown[] = [params.fromSeq, effectiveToSeq];
     let sql = "SELECT * FROM events WHERE seq >= $1 AND seq <= $2";
     if (params.sessionId) {
       values.push(params.sessionId);
@@ -410,9 +611,13 @@ export class PostgresMemoryStore implements MemoryStore {
     sql: string,
     params?: ReadOnlySqlParams
   ): Promise<SqlQueryResult> {
-    const cleanSql = validateReadOnlySql(sql);
-    const maxRows = Math.max(1, Math.min(params?.maxRows ?? 100, 500));
-    const maxBytes = Math.max(1024, Math.min(params?.maxBytes ?? 32 * 1024, 128 * 1024));
+    const validatedSql = validateReadOnlySql(sql);
+    const cleanSql =
+      params?.maxSeq !== undefined
+        ? applyWatermarkClamping(validatedSql, params.maxSeq, "public")
+        : validatedSql;
+    const maxRows = Math.max(1, Math.min(params?.maxRows ?? 100, 2000));
+    const maxBytes = Math.max(1024, Math.min(params?.maxBytes ?? 32 * 1024, 4 * 1024 * 1024));
     const timeoutMs = Math.max(250, Math.min(params?.timeoutMs ?? 3000, 10000));
 
     const client = await this.pool.connect();
@@ -866,6 +1071,10 @@ export class PostgresMemoryStore implements MemoryStore {
       args.push(params.eventTypes);
       where.push(`event_type = ANY($${args.length}::text[])`);
     }
+    if (params.maxSeq !== undefined) {
+      args.push(params.maxSeq);
+      where.push(`seq <= $${args.length}`);
+    }
 
     args.push(limit);
 
@@ -894,6 +1103,719 @@ export class PostgresMemoryStore implements MemoryStore {
       snippet: String(r.snippet ?? ""),
       score: Number(r.score ?? 0),
     }));
+  }
+
+  async searchEpisodes(params: SearchParams): Promise<EpisodeSearchHit[]> {
+    const query = params.query.trim();
+    if (!query) return [];
+    const limit = Math.max(1, Math.min(params.limit ?? 20, 100));
+
+    const args: unknown[] = [query];
+    const where: string[] = [
+      "(to_tsvector('english', coalesce(title, '') || ' ' || coalesce(summary, '')) @@ websearch_to_tsquery('english', $1) OR title ILIKE '%' || $1 || '%' OR summary ILIKE '%' || $1 || '%')",
+    ];
+
+    if (!params.allRepos && params.repoId) {
+      args.push(params.repoId);
+      where.push(`(repo_id = $${args.length} OR repo_id IS NULL)`);
+    }
+    if (params.agentId) {
+      args.push(params.agentId);
+      where.push(`agent_id = $${args.length}`);
+    }
+    if (params.maxSeq !== undefined) {
+      args.push(params.maxSeq);
+      where.push(`end_seq <= $${args.length}`);
+    }
+    args.push(limit);
+
+    const res = await this.pool.query(
+      `SELECT *,
+        ts_headline('english', summary, websearch_to_tsquery('english', $1), 'StartSel=[, StopSel=], MaxWords=25, MinWords=8') AS snippet,
+        -ts_rank_cd(to_tsvector('english', coalesce(title, '') || ' ' || coalesce(summary, '')), websearch_to_tsquery('english', $1)) AS score
+      FROM episode_summaries
+      WHERE ${where.join(" AND ")}
+      ORDER BY score ASC, end_seq DESC
+      LIMIT $${args.length}`,
+      args
+    );
+
+    return res.rows.map((r) => ({
+      episode_id: Number(r.episode_id),
+      repo_id: r.repo_id ? String(r.repo_id) : null,
+      branch: r.branch ? String(r.branch) : null,
+      agent_id: String(r.agent_id),
+      session_id: String(r.session_id),
+      start_seq: Number(r.start_seq),
+      end_seq: Number(r.end_seq),
+      title: String(r.title),
+      summary: String(r.summary),
+      files: Array.isArray(r.files_touched) ? r.files_touched.map(String) : [],
+      created_at: toIsoString(r.created_at),
+      snippet: String(r.snippet ?? r.summary ?? ""),
+      score: Number(r.score ?? 0),
+    }));
+  }
+
+  // ============================================================
+  // Part 2 Pillar 1: Vector Storage & Semantic Search
+  // ============================================================
+
+  async upsertEventVectors(
+    entries: Array<{ seq: number; model: string; vector: Float32Array }>
+  ): Promise<void> {
+    if (entries.length === 0) return;
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN");
+      for (const e of entries) {
+        const norm = normalizeVector(e.vector);
+        const blob = Buffer.from(float32ToBuffer(norm));
+        if (this.pgvectorEnabled) {
+          await client.query(
+            `INSERT INTO events_vec (seq, model, dim, vector_blob, embedding, updated_at)
+             VALUES ($1, $2, $3, $4, $5::vector, now())
+             ON CONFLICT (seq) DO UPDATE SET
+               model = EXCLUDED.model,
+               dim = EXCLUDED.dim,
+               vector_blob = EXCLUDED.vector_blob,
+               embedding = EXCLUDED.embedding,
+               updated_at = now()`,
+            [e.seq, e.model, norm.length, blob, float32ToPgVectorLiteral(norm)]
+          );
+        } else {
+          await client.query(
+            `INSERT INTO events_vec (seq, model, dim, vector_blob, updated_at)
+             VALUES ($1, $2, $3, $4, now())
+             ON CONFLICT (seq) DO UPDATE SET
+               model = EXCLUDED.model,
+               dim = EXCLUDED.dim,
+               vector_blob = EXCLUDED.vector_blob,
+               updated_at = now()`,
+            [e.seq, e.model, norm.length, blob]
+          );
+        }
+      }
+      await client.query("COMMIT");
+    } catch (err) {
+      await client.query("ROLLBACK");
+      throw err;
+    } finally {
+      client.release?.();
+    }
+  }
+
+  async upsertEpisodeVectors(
+    entries: Array<{ episodeId: number; model: string; vector: Float32Array }>
+  ): Promise<void> {
+    if (entries.length === 0) return;
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN");
+      for (const e of entries) {
+        const norm = normalizeVector(e.vector);
+        const blob = Buffer.from(float32ToBuffer(norm));
+        if (this.pgvectorEnabled) {
+          await client.query(
+            `INSERT INTO episodes_vec (episode_id, model, dim, vector_blob, embedding, updated_at)
+             VALUES ($1, $2, $3, $4, $5::vector, now())
+             ON CONFLICT (episode_id) DO UPDATE SET
+               model = EXCLUDED.model,
+               dim = EXCLUDED.dim,
+               vector_blob = EXCLUDED.vector_blob,
+               embedding = EXCLUDED.embedding,
+               updated_at = now()`,
+            [e.episodeId, e.model, norm.length, blob, float32ToPgVectorLiteral(norm)]
+          );
+        } else {
+          await client.query(
+            `INSERT INTO episodes_vec (episode_id, model, dim, vector_blob, updated_at)
+             VALUES ($1, $2, $3, $4, now())
+             ON CONFLICT (episode_id) DO UPDATE SET
+               model = EXCLUDED.model,
+               dim = EXCLUDED.dim,
+               vector_blob = EXCLUDED.vector_blob,
+               updated_at = now()`,
+            [e.episodeId, e.model, norm.length, blob]
+          );
+        }
+      }
+      await client.query("COMMIT");
+    } catch (err) {
+      await client.query("ROLLBACK");
+      throw err;
+    } finally {
+      client.release?.();
+    }
+  }
+
+  async upsertAlgorithmVector(entry: {
+    algoId: number;
+    model: string;
+    vector: Float32Array;
+  }): Promise<void> {
+    const norm = normalizeVector(entry.vector);
+    const blob = Buffer.from(float32ToBuffer(norm));
+    if (this.pgvectorEnabled) {
+      await this.pool.query(
+        `INSERT INTO retrieval_algorithms_vec (algo_id, model, dim, vector_blob, embedding, updated_at)
+         VALUES ($1, $2, $3, $4, $5::vector, now())
+         ON CONFLICT (algo_id) DO UPDATE SET
+           model = EXCLUDED.model,
+           dim = EXCLUDED.dim,
+           vector_blob = EXCLUDED.vector_blob,
+           embedding = EXCLUDED.embedding,
+           updated_at = now()`,
+        [entry.algoId, entry.model, norm.length, blob, float32ToPgVectorLiteral(norm)]
+      );
+    } else {
+      await this.pool.query(
+        `INSERT INTO retrieval_algorithms_vec (algo_id, model, dim, vector_blob, updated_at)
+         VALUES ($1, $2, $3, $4, now())
+         ON CONFLICT (algo_id) DO UPDATE SET
+           model = EXCLUDED.model,
+           dim = EXCLUDED.dim,
+           vector_blob = EXCLUDED.vector_blob,
+           updated_at = now()`,
+        [entry.algoId, entry.model, norm.length, blob]
+      );
+    }
+  }
+
+  async vectorSearchEvents(params: VectorSearchParams): Promise<VectorSearchHit[]> {
+    const limit = Math.max(1, Math.min(params.limit ?? 20, 200));
+    const queryVec = normalizeVector(params.queryVector);
+    if (queryVec.length === 0) return [];
+
+    const args: unknown[] = [queryVec.length];
+    const where: string[] = ["v.dim = $1"];
+
+    if (params.model) {
+      args.push(params.model);
+      where.push(`v.model = $${args.length}`);
+    }
+    if (!params.allRepos && params.repoId) {
+      args.push(params.repoId);
+      where.push(`(e.repo_id = $${args.length} OR e.repo_id IS NULL)`);
+    }
+    if (params.agentId) {
+      args.push(params.agentId);
+      where.push(`e.agent_id = $${args.length}`);
+    }
+    if (params.eventTypes && params.eventTypes.length > 0) {
+      args.push(params.eventTypes);
+      where.push(`e.event_type = ANY($${args.length}::text[])`);
+    }
+    if (params.maxSeq !== undefined) {
+      args.push(params.maxSeq);
+      where.push(`e.seq <= $${args.length}`);
+    }
+
+    const res = await this.pool.query(
+      `SELECT e.seq, e.ts, e.agent_id, e.session_id, e.repo_id, e.branch,
+              e.event_type, e.trust_level, e.files_touched, e.searchable_text,
+              v.vector_blob
+       FROM events_vec v
+       JOIN events e ON e.seq = v.seq
+       WHERE ${where.join(" AND ")}`,
+      args
+    );
+
+    const nowMs = Date.now();
+    const scored: VectorSearchHit[] = [];
+    for (const r of res.rows) {
+      const rawBuf = r.vector_blob as Uint8Array;
+      const vec = bufferToFloat32(rawBuf);
+      const cosine = cosineSimilarity(queryVec, vec);
+      const tsIso = toIsoString(r.ts);
+      const score = recencyWeightedScore({
+        cosineSim: cosine,
+        tsIso,
+        recencyWeight: params.recencyWeight,
+        halfLifeDays: params.halfLifeDays,
+        nowMs,
+      });
+      const text = String(r.searchable_text ?? "");
+      scored.push({
+        seq: Number(r.seq),
+        ts: tsIso,
+        agent_id: String(r.agent_id),
+        session_id: String(r.session_id),
+        repo_id: r.repo_id ? String(r.repo_id) : null,
+        branch: r.branch ? String(r.branch) : null,
+        event_type: String(r.event_type) as EventType,
+        trust_level: String(r.trust_level ?? "agent") as TrustLevel,
+        files_touched: Array.isArray(r.files_touched) ? r.files_touched.map(String) : [],
+        searchable_text: text,
+        snippet: makePgSnippet(text),
+        cosine_score: cosine,
+        score,
+      });
+    }
+
+    scored.sort((a, b) => b.score - a.score || b.seq - a.seq);
+    return scored.slice(0, limit);
+  }
+
+  async vectorSearchEpisodes(params: VectorSearchParams): Promise<EpisodeVectorHit[]> {
+    const limit = Math.max(1, Math.min(params.limit ?? 20, 200));
+    const queryVec = normalizeVector(params.queryVector);
+    if (queryVec.length === 0) return [];
+
+    const args: unknown[] = [queryVec.length];
+    const where: string[] = ["v.dim = $1"];
+
+    if (params.model) {
+      args.push(params.model);
+      where.push(`v.model = $${args.length}`);
+    }
+    if (!params.allRepos && params.repoId) {
+      args.push(params.repoId);
+      where.push(`(ep.repo_id = $${args.length} OR ep.repo_id IS NULL)`);
+    }
+    if (params.agentId) {
+      args.push(params.agentId);
+      where.push(`ep.agent_id = $${args.length}`);
+    }
+    if (params.maxSeq !== undefined) {
+      args.push(params.maxSeq);
+      where.push(`ep.end_seq <= $${args.length}`);
+    }
+
+    const res = await this.pool.query(
+      `SELECT ep.*, v.vector_blob
+       FROM episodes_vec v
+       JOIN episode_summaries ep ON ep.episode_id = v.episode_id
+       WHERE ${where.join(" AND ")}`,
+      args
+    );
+
+    const nowMs = Date.now();
+    const scored: EpisodeVectorHit[] = [];
+    for (const r of res.rows) {
+      const vec = bufferToFloat32(r.vector_blob as Uint8Array);
+      const cosine = cosineSimilarity(queryVec, vec);
+      const createdAt = toIsoString(r.created_at);
+      const score = recencyWeightedScore({
+        cosineSim: cosine,
+        tsIso: createdAt,
+        recencyWeight: params.recencyWeight,
+        halfLifeDays: params.halfLifeDays,
+        nowMs,
+      });
+      scored.push({
+        episode_id: Number(r.episode_id),
+        repo_id: r.repo_id ? String(r.repo_id) : null,
+        branch: r.branch ? String(r.branch) : null,
+        agent_id: String(r.agent_id),
+        session_id: String(r.session_id),
+        start_seq: Number(r.start_seq),
+        end_seq: Number(r.end_seq),
+        title: String(r.title),
+        summary: String(r.summary),
+        files: Array.isArray(r.files_touched) ? r.files_touched.map(String) : [],
+        created_at: createdAt,
+        cosine_score: cosine,
+        score,
+      });
+    }
+
+    scored.sort((a, b) => b.score - a.score || b.end_seq - a.end_seq);
+    return scored.slice(0, limit);
+  }
+
+  async getEventsMissingVectors(model: string, limit = 100): Promise<CanonicalEvent[]> {
+    const safeLimit = Math.max(1, Math.min(limit, 1000));
+    const res = await this.pool.query(
+      `SELECT e.*
+       FROM events e
+       LEFT JOIN events_vec v ON v.seq = e.seq AND v.model = $1
+       WHERE v.seq IS NULL AND length(trim(e.searchable_text)) > 0
+       ORDER BY e.seq ASC
+       LIMIT $2`,
+      [model, safeLimit]
+    );
+    return res.rows.map(mapPgEventRow);
+  }
+
+  async getEpisodesMissingVectors(model: string, limit = 100): Promise<EpisodeSummary[]> {
+    const safeLimit = Math.max(1, Math.min(limit, 1000));
+    const res = await this.pool.query(
+      `SELECT ep.*
+       FROM episode_summaries ep
+       LEFT JOIN episodes_vec v ON v.episode_id = ep.episode_id AND v.model = $1
+       WHERE v.episode_id IS NULL
+       ORDER BY ep.episode_id ASC
+       LIMIT $2`,
+      [model, safeLimit]
+    );
+    return res.rows.map((r) => ({
+      episode_id: Number(r.episode_id),
+      repo_id: r.repo_id ? String(r.repo_id) : null,
+      branch: r.branch ? String(r.branch) : null,
+      agent_id: String(r.agent_id),
+      session_id: String(r.session_id),
+      start_seq: Number(r.start_seq),
+      end_seq: Number(r.end_seq),
+      title: String(r.title),
+      summary: String(r.summary),
+      files: Array.isArray(r.files_touched) ? r.files_touched.map(String) : [],
+      created_at: toIsoString(r.created_at),
+    }));
+  }
+
+  // ============================================================
+  // Part 2 Pillar 3: Strange-Loop Retrieval Algorithms (L1.5)
+  // ============================================================
+
+  async saveRetrievalAlgorithm(input: SaveAlgorithmInput): Promise<RetrievalAlgorithm> {
+    const scopeType: AlgorithmScopeType = input.scope_type ?? "global";
+    const scopeId = scopeType === "global" ? "global" : (input.scope_id || "global");
+
+    let version = input.version;
+    if (version === undefined) {
+      const vRes = await this.pool.query(
+        "SELECT COALESCE(MAX(version), 0)::int AS max_v FROM retrieval_algorithms WHERE slug = $1",
+        [input.slug]
+      );
+      version = Number(vRes.rows[0]?.max_v ?? 0) + 1;
+    }
+
+    const res = await this.pool.query(
+      `INSERT INTO retrieval_algorithms (
+        slug, version, parent_algo_id, scope_type, scope_id,
+        title, intent_description, trigger_tags, params_schema,
+        code, author_agent_id, origin_seqs, status, created_at, updated_at
+      ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,now(),now())
+      RETURNING *`,
+      [
+        input.slug,
+        version,
+        input.parent_algo_id ?? null,
+        scopeType,
+        scopeId,
+        input.title,
+        input.intent_description,
+        input.trigger_tags ?? [],
+        JSON.stringify(input.params_schema ?? {}),
+        input.code,
+        input.author_agent_id,
+        input.origin_seqs ?? [],
+        input.status ?? "candidate",
+      ]
+    );
+    return mapPgAlgorithmRow(res.rows[0]!);
+  }
+
+  async getRetrievalAlgorithm(
+    slug: string,
+    version?: number
+  ): Promise<RetrievalAlgorithm | null> {
+    const res =
+      version !== undefined
+        ? await this.pool.query(
+            "SELECT * FROM retrieval_algorithms WHERE slug = $1 AND version = $2",
+            [slug, version]
+          )
+        : await this.pool.query(
+            `SELECT * FROM retrieval_algorithms
+             WHERE slug = $1
+             ORDER BY
+               CASE status
+                 WHEN 'promoted' THEN 1
+                 WHEN 'verified' THEN 2
+                 WHEN 'candidate' THEN 3
+                 ELSE 4
+               END ASC,
+               version DESC
+             LIMIT 1`,
+            [slug]
+          );
+    return res.rows[0] ? mapPgAlgorithmRow(res.rows[0]) : null;
+  }
+
+  async getRetrievalAlgorithmById(algoId: number): Promise<RetrievalAlgorithm | null> {
+    const res = await this.pool.query(
+      "SELECT * FROM retrieval_algorithms WHERE algo_id = $1",
+      [algoId]
+    );
+    return res.rows[0] ? mapPgAlgorithmRow(res.rows[0]) : null;
+  }
+
+  async searchRetrievalAlgorithms(
+    params: SearchAlgorithmsParams
+  ): Promise<RetrievalAlgorithm[]> {
+    const limit = Math.max(1, Math.min(params.limit ?? 10, 50));
+    const allowedStatuses: AlgorithmStatus[] = ["promoted", "verified"];
+    if (params.includeCandidates ?? true) allowedStatuses.push("candidate");
+    if (params.includeDeprecated) allowedStatuses.push("deprecated");
+
+    const args: unknown[] = [allowedStatuses];
+    const where: string[] = ["status = ANY($1::text[])"];
+    if (params.repoId) {
+      args.push(params.repoId);
+      where.push(`(scope_type = 'global' OR (scope_type = 'repo' AND scope_id = $${args.length}))`);
+    }
+
+    const queryText = params.query.trim();
+    if (queryText) {
+      args.push(queryText);
+      const qIdx = args.length;
+      where.push(
+        `(fts_vec @@ websearch_to_tsquery('english', $${qIdx}) OR slug ILIKE '%' || $${qIdx} || '%' OR title ILIKE '%' || $${qIdx} || '%' OR intent_description ILIKE '%' || $${qIdx} || '%')`
+      );
+    }
+
+    const res = await this.pool.query(
+      `SELECT * FROM retrieval_algorithms WHERE ${where.join(" AND ")} ORDER BY helped_count DESC, version DESC LIMIT 100`,
+      args
+    );
+
+    const ranked = res.rows
+      .map((r) => {
+        const algo = mapPgAlgorithmRow(r);
+        return { algo, score: computeAlgorithmRankScore(algo, 0.5) };
+      })
+      .sort((a, b) => b.score - a.score || b.algo.version - a.algo.version);
+
+    return ranked.slice(0, limit).map((x) => x.algo);
+  }
+
+  async listPromotedAlgorithms(
+    repoId?: string | null,
+    limit = 5
+  ): Promise<RetrievalAlgorithm[]> {
+    const safeLimit = Math.max(1, Math.min(limit, 20));
+    const res = repoId
+      ? await this.pool.query(
+          `SELECT * FROM retrieval_algorithms
+           WHERE status = 'promoted'
+             AND (scope_type = 'global' OR (scope_type = 'repo' AND scope_id = $1))
+           ORDER BY CASE scope_type WHEN 'repo' THEN 1 ELSE 2 END ASC, helped_count DESC, version DESC
+           LIMIT $2`,
+          [repoId, safeLimit]
+        )
+      : await this.pool.query(
+          `SELECT * FROM retrieval_algorithms
+           WHERE status = 'promoted' AND scope_type = 'global'
+           ORDER BY helped_count DESC, version DESC
+           LIMIT $1`,
+          [safeLimit]
+        );
+    return res.rows.map(mapPgAlgorithmRow);
+  }
+
+  async updateAlgorithmStatus(algoId: number, status: AlgorithmStatus): Promise<void> {
+    const target = await this.getRetrievalAlgorithmById(algoId);
+    if (!target) throw new Error(`Retrieval algorithm #${algoId} not found.`);
+
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN");
+      if (status === "promoted") {
+        await client.query(
+          "UPDATE retrieval_algorithms SET status = 'deprecated', updated_at = now() WHERE slug = $1 AND algo_id != $2 AND status = 'promoted'",
+          [target.slug, algoId]
+        );
+      }
+      await client.query(
+        "UPDATE retrieval_algorithms SET status = $1, updated_at = now() WHERE algo_id = $2",
+        [status, algoId]
+      );
+      await client.query("COMMIT");
+    } catch (err) {
+      await client.query("ROLLBACK");
+      throw err;
+    } finally {
+      client.release?.();
+    }
+  }
+
+  async recordAlgorithmRun(run: Omit<AlgorithmRunRecord, "run_id">): Promise<number> {
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN");
+      const insertRes = await client.query(
+        `INSERT INTO retrieval_algorithm_runs (
+          algo_id, caller_agent_id, repo_id, params, watermark_seq,
+          status, error_message, duration_ms, subcall_count,
+          off_context_tokens, return_tokens, estimated_cost_usd,
+          result_preview, feedback, feedback_note, ts
+        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
+        RETURNING run_id`,
+        [
+          run.algo_id,
+          run.caller_agent_id,
+          run.repo_id ?? null,
+          JSON.stringify(run.params ?? {}),
+          run.watermark_seq,
+          run.status,
+          run.error_message ?? null,
+          run.duration_ms,
+          run.subcall_count,
+          run.off_context_tokens,
+          run.return_tokens,
+          run.estimated_cost_usd,
+          run.result_preview ? run.result_preview.slice(0, 1000) : null,
+          run.feedback ?? null,
+          run.feedback_note ?? null,
+          run.ts || new Date().toISOString(),
+        ]
+      );
+      const runId = Number(insertRes.rows[0]?.run_id ?? 0);
+
+      const algoRes = await client.query(
+        "SELECT * FROM retrieval_algorithms WHERE algo_id = $1",
+        [run.algo_id]
+      );
+      if (algoRes.rows[0]) {
+        const algo = mapPgAlgorithmRow(algoRes.rows[0]);
+        const nextRuns = algo.run_count + 1;
+        const nextErrors = algo.error_count + (run.status !== "ok" ? 1 : 0);
+        const nextStatus = computeNextAlgorithmStatus({
+          status: algo.status,
+          run_count: nextRuns,
+          helped_count: algo.helped_count,
+          missed_count: algo.missed_count,
+          error_count: nextErrors,
+        });
+        await client.query(
+          `UPDATE retrieval_algorithms
+           SET run_count = $1,
+               error_count = $2,
+               avg_duration_ms = $3,
+               avg_subcalls = $4,
+               avg_return_tokens = $5,
+               avg_cost_usd = $6,
+               status = $7,
+               updated_at = now()
+           WHERE algo_id = $8`,
+          [
+            nextRuns,
+            nextErrors,
+            (algo.avg_duration_ms * algo.run_count + run.duration_ms) / nextRuns,
+            (algo.avg_subcalls * algo.run_count + run.subcall_count) / nextRuns,
+            (algo.avg_return_tokens * algo.run_count + run.return_tokens) / nextRuns,
+            (algo.avg_cost_usd * algo.run_count + run.estimated_cost_usd) / nextRuns,
+            nextStatus,
+            run.algo_id,
+          ]
+        );
+      }
+
+      await client.query("COMMIT");
+      return runId;
+    } catch (err) {
+      await client.query("ROLLBACK");
+      throw err;
+    } finally {
+      client.release?.();
+    }
+  }
+
+  async recordAlgorithmFeedback(params: {
+    runId: number;
+    feedback: AlgorithmFeedback;
+    note?: string;
+  }): Promise<{ algo: RetrievalAlgorithm; statusChanged: boolean }> {
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN");
+      const runRes = await client.query(
+        "SELECT * FROM retrieval_algorithm_runs WHERE run_id = $1",
+        [params.runId]
+      );
+      if (!runRes.rows[0]) throw new Error(`Algorithm run #${params.runId} not found.`);
+      const run = mapPgAlgorithmRunRow(runRes.rows[0]);
+
+      await client.query(
+        "UPDATE retrieval_algorithm_runs SET feedback = $1, feedback_note = $2 WHERE run_id = $3",
+        [params.feedback, params.note ?? run.feedback_note ?? null, params.runId]
+      );
+
+      const algoRes = await client.query(
+        "SELECT * FROM retrieval_algorithms WHERE algo_id = $1",
+        [run.algo_id]
+      );
+      if (!algoRes.rows[0]) throw new Error(`Retrieval algorithm #${run.algo_id} not found.`);
+      const algo = mapPgAlgorithmRow(algoRes.rows[0]);
+
+      let helped = algo.helped_count;
+      let missed = algo.missed_count;
+      if (run.feedback === "helped") helped = Math.max(0, helped - 1);
+      if (run.feedback === "missed" || run.feedback === "noisy") missed = Math.max(0, missed - 1);
+      if (params.feedback === "helped") helped += 1;
+      if (params.feedback === "missed" || params.feedback === "noisy") missed += 1;
+
+      const nextStatus = computeNextAlgorithmStatus({
+        status: algo.status,
+        run_count: algo.run_count,
+        helped_count: helped,
+        missed_count: missed,
+        error_count: algo.error_count,
+      });
+
+      if (nextStatus === "promoted" && algo.status !== "promoted") {
+        await client.query(
+          "UPDATE retrieval_algorithms SET status = 'deprecated', updated_at = now() WHERE slug = $1 AND algo_id != $2 AND status = 'promoted'",
+          [algo.slug, algo.algo_id]
+        );
+      }
+
+      const updRes = await client.query(
+        `UPDATE retrieval_algorithms
+         SET helped_count = $1, missed_count = $2, status = $3, updated_at = now()
+         WHERE algo_id = $4
+         RETURNING *`,
+        [helped, missed, nextStatus, algo.algo_id]
+      );
+      await client.query("COMMIT");
+      return {
+        algo: mapPgAlgorithmRow(updRes.rows[0]!),
+        statusChanged: nextStatus !== algo.status,
+      };
+    } catch (err) {
+      await client.query("ROLLBACK");
+      throw err;
+    } finally {
+      client.release?.();
+    }
+  }
+
+  async listAlgorithmRuns(params: {
+    algoId?: number;
+    slug?: string;
+    feedback?: AlgorithmFeedback;
+    limit?: number;
+  }): Promise<AlgorithmRunRecord[]> {
+    const limit = Math.max(1, Math.min(params.limit ?? 50, 200));
+    const where: string[] = [];
+    const args: unknown[] = [];
+
+    if (params.algoId !== undefined) {
+      args.push(params.algoId);
+      where.push(`r.algo_id = $${args.length}`);
+    }
+    if (params.slug) {
+      args.push(params.slug);
+      where.push(`a.slug = $${args.length}`);
+    }
+    if (params.feedback) {
+      args.push(params.feedback);
+      where.push(`r.feedback = $${args.length}`);
+    }
+    args.push(limit);
+
+    const res = await this.pool.query(
+      `SELECT r.*
+       FROM retrieval_algorithm_runs r
+       JOIN retrieval_algorithms a ON a.algo_id = r.algo_id
+       ${where.length ? `WHERE ${where.join(" AND ")}` : ""}
+       ORDER BY r.run_id DESC
+       LIMIT $${args.length}`,
+      args
+    );
+    return res.rows.map(mapPgAlgorithmRunRow);
   }
 
   async getCheckpoint(sourceKey: string): Promise<HarvesterCheckpoint | null> {

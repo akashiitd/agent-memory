@@ -43,12 +43,18 @@ describe("CLI binary & mcp-stdio bridge", () => {
 
     const tools = await client.listTools();
     expect(tools.tools.map((t) => t.name).sort()).toEqual([
+      "memory_algo_feedback",
+      "memory_algo_run",
+      "memory_algo_save",
+      "memory_algo_search",
       "memory_context",
       "memory_index",
       "memory_log",
       "memory_read",
+      "memory_rlm_execute",
       "memory_search",
       "memory_sql",
+      "memory_vec_search",
     ]);
 
     await client.callTool({

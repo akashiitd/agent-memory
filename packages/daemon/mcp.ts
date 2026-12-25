@@ -4,11 +4,21 @@ import { z } from "zod";
 import {
   normalizeTouchedFiles,
   resolveRepoContext,
+  type AlgorithmFeedback,
+  type AlgorithmScopeType,
   type CanonicalEvent,
   type EventType,
   type MemoryStore,
   type TrustLevel,
 } from "../core/index.js";
+import {
+  AlgorithmManager,
+  ProviderManager,
+  RlmExecutor,
+  createEmbeddingProviderFromEnv,
+  createSubModelProviderFromEnv,
+  type EmbeddingProvider,
+} from "../rlm/index.js";
 import { renderL0Markdown, type BackgroundIndexer } from "./indexer.js";
 import type { WriteQueue } from "./write-queue.js";
 
@@ -16,6 +26,10 @@ export interface MemoryMcpDeps {
   store: MemoryStore;
   writeQueue: WriteQueue;
   indexer: BackgroundIndexer;
+  providerManager?: ProviderManager;
+  rlmExecutor?: RlmExecutor;
+  algorithmManager?: AlgorithmManager;
+  embeddingProvider?: EmbeddingProvider | null;
   defaultCwd?: string;
 }
 
@@ -54,9 +68,38 @@ function resolveScope(args: { repo_id?: string; cwd?: string; branch?: string },
  * + L0 MCP Resources (memory://l0/current and memory://l0/{repo_id}/{branch}).
  */
 export function createMemoryMcpServer(deps: MemoryMcpDeps): McpServer {
+  const staticEmbed =
+    deps.embeddingProvider !== undefined
+      ? deps.embeddingProvider
+      : createEmbeddingProviderFromEnv();
+
+  const getEmbeddingProvider = (): EmbeddingProvider | null =>
+    deps.providerManager ? deps.providerManager.getEmbeddingProvider() : staticEmbed;
+
+  const rlmExecutor =
+    deps.rlmExecutor ??
+    new RlmExecutor({
+      store: deps.store,
+      embeddingProvider: getEmbeddingProvider(),
+      subModelProvider: deps.providerManager
+        ? deps.providerManager.getSubModelProvider()
+        : createSubModelProviderFromEnv(),
+    });
+
+  const algorithmManager =
+    deps.algorithmManager ??
+    new AlgorithmManager({
+      store: deps.store,
+      executor: rlmExecutor,
+      embeddingProvider: getEmbeddingProvider(),
+      logProvenanceEvent: async (ev) => {
+        await deps.writeQueue.enqueue([ev]);
+      },
+    });
+
   const server = new McpServer({
     name: "shared-agent-memory",
-    version: "0.1.0",
+    version: "0.2.0",
   });
 
   // ============================================================
@@ -84,10 +127,12 @@ export function createMemoryMcpServer(deps: MemoryMcpDeps): McpServer {
       const latestEpisode = scope.repoId
         ? await deps.store.getLatestBranchEpisode(scope.repoId, scope.branch)
         : null;
+      const promotedAlgorithms = await deps.store.listPromotedAlgorithms(scope.repoId, 4);
 
       const md = renderL0Markdown({
         entries,
         latestEpisode,
+        promotedAlgorithms,
         repoId: scope.repoId,
         branch: scope.branch,
       });
@@ -498,6 +543,431 @@ export function createMemoryMcpServer(deps: MemoryMcpDeps): McpServer {
   );
 
   // ============================================================
+  // TOOL 7 (Part 2 Pillar 1): memory_vec_search (Direct Semantic Search)
+  // ============================================================
+  server.registerTool(
+    "memory_vec_search",
+    {
+      title: "Memory Vector Search (Semantic Cosine Recall)",
+      description:
+        "Runs direct semantic cosine search over events_vec or episodes_vec with optional recency weighting. Gracefully reports unavailable when embeddings are not configured.",
+      inputSchema: {
+        query: z.string().min(1).describe("Natural-language semantic or style-based query"),
+        target: z.enum(["events", "episodes"]).default("events").describe("Search events_vec or episodes_vec"),
+        repo_id: z.string().optional().describe("Normalized repo_id"),
+        cwd: z.string().optional().describe("Working directory to auto-resolve repo_id"),
+        all_repos: z.boolean().optional().describe("Search across all repositories (default false)"),
+        agent_id: z.string().optional().describe("Optional filter by agent_id"),
+        event_types: z.array(z.enum(EVENT_TYPE_VALUES)).optional().describe("Filter event types (target='events')"),
+        recency_weight: z.number().min(0).max(1).optional().describe("Recency blend weight 0..1 (default 0)"),
+        limit: z.number().int().min(1).max(100).optional().describe("Max hits (default 20)"),
+      },
+    },
+    async (args) => {
+      const activeEmbed = getEmbeddingProvider();
+      if (!activeEmbed) {
+        return {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify(
+                {
+                  available: false,
+                  hits: [],
+                  note: "Embeddings not configured (run `agent-mem provider use <provider> --role embed` or set AGENT_MEMORY_EMBED_URL / AGENT_MEMORY_EMBED_MODEL); use memory_search or memory_sql.",
+                },
+                null,
+                2
+              ),
+            },
+          ],
+        };
+      }
+
+      const scope = resolveScope(args, deps.defaultCwd);
+      try {
+        const [queryVector] = await activeEmbed.embed([args.query]);
+        if (!queryVector) {
+          return {
+            content: [{ type: "text", text: JSON.stringify({ available: true, hits: [] }, null, 2) }],
+          };
+        }
+
+        if (args.target === "episodes") {
+          const hits = await deps.store.vectorSearchEpisodes({
+            queryVector,
+            model: activeEmbed.model,
+            repoId: scope.repoId,
+            allRepos: args.all_repos ?? false,
+            agentId: args.agent_id,
+            recencyWeight: args.recency_weight,
+            limit: args.limit ?? 20,
+          });
+          return {
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify(
+                  { available: true, target: "episodes", model: activeEmbed.model, count: hits.length, hits },
+                  null,
+                  2
+                ),
+              },
+            ],
+          };
+        }
+
+        const hits = await deps.store.vectorSearchEvents({
+          queryVector,
+          model: activeEmbed.model,
+          repoId: scope.repoId,
+          allRepos: args.all_repos ?? false,
+          agentId: args.agent_id,
+          eventTypes: args.event_types as EventType[] | undefined,
+          recencyWeight: args.recency_weight,
+          limit: args.limit ?? 20,
+        });
+        return {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify(
+                { available: true, target: "events", model: activeEmbed.model, count: hits.length, hits },
+                null,
+                2
+              ),
+            },
+          ],
+        };
+      } catch (err) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: "text",
+              text: `Vector search failed: ${err instanceof Error ? err.message : String(err)}`,
+            },
+          ],
+        };
+      }
+    }
+  );
+
+  // ============================================================
+  // TOOL 8 (Part 2 Pillar 2): memory_rlm_execute (Stateful Sandboxed JS REPL)
+  // ============================================================
+  server.registerTool(
+    "memory_rlm_execute",
+    {
+      title: "Memory RLM Execute (Off-Context Stateful JS REPL)",
+      description:
+        "Runs sandboxed JavaScript in an isolated worker_threads + node:vm REPL with persistent `state`, read-only `threads.*` queries (up to 2000 rows / 4 MB off-context), parallel `infer.run()` sub-LLM calls, `algos.*`, and `utils.*`. Only a compact <=8 KB return value + state_summary enters your context.",
+      inputSchema: {
+        code: z.string().min(1).describe("Async JavaScript body (use `return ...` for compact distilled output; store large data in `state`)."),
+        rlm_session_id: z.string().optional().describe("Persistent REPL session ID to reuse `state` across turns"),
+        cwd: z.string().optional().describe("Working directory to auto-resolve default repo_id"),
+        repo_id: z.string().optional().describe("Optional default repo_id for threads.search / vecSearch"),
+        timeout_ms: z.number().int().min(100).max(60000).optional().describe("Hard CPU timeout in ms (default 30000, max 60000)"),
+        max_subcalls: z.number().int().min(1).max(64).optional().describe("Max parallel infer.run() calls for this turn (default 32, max 64)"),
+        reset_state: z.boolean().optional().describe("Clear persistent `state` for rlm_session_id before running"),
+      },
+    },
+    async (args) => {
+      const scope = resolveScope(args, deps.defaultCwd);
+      const exec = await rlmExecutor.execute({
+        code: args.code,
+        rlmSessionId: args.rlm_session_id,
+        repoId: scope.repoId,
+        cwd: scope.cwd,
+        timeoutMs: args.timeout_ms,
+        maxSubCalls: args.max_subcalls,
+        resetState: args.reset_state,
+      });
+
+      return {
+        isError: !exec.ok,
+        content: [{ type: "text", text: JSON.stringify(exec, null, 2) }],
+      };
+    }
+  );
+
+  // ============================================================
+  // TOOL 9 (Part 2 Pillar 3): memory_algo_search (Strange-Loop Discovery)
+  // ============================================================
+  server.registerTool(
+    "memory_algo_search",
+    {
+      title: "Memory Algorithm Search (L1.5 Retrieval Recipes)",
+      description:
+        "Searches saved parameterized retrieval algorithms by task intent, combining FTS5/vector relevance with empirical win rate and cost.",
+      inputSchema: {
+        query: z.string().describe("Task intent or retrieval goal (empty string lists top algorithms)"),
+        repo_id: z.string().optional().describe("Normalized repo_id"),
+        cwd: z.string().optional().describe("Working directory to auto-resolve repo_id"),
+        include_candidates: z.boolean().optional().describe("Include unverified candidate algorithms (default true)"),
+        limit: z.number().int().min(1).max(50).optional().describe("Max algorithms to return (default 10)"),
+      },
+    },
+    async (args) => {
+      await algorithmManager.seedBuiltInAlgorithms();
+      const scope = resolveScope(args, deps.defaultCwd);
+      const algos = await algorithmManager.searchAlgorithms({
+        query: args.query,
+        repoId: scope.repoId,
+        includeCandidates: args.include_candidates ?? true,
+        limit: args.limit ?? 10,
+      });
+
+      const payload = algos.map((a) => ({
+        algo_id: a.algo_id,
+        slug: a.slug,
+        version: a.version,
+        parent_algo_id: a.parent_algo_id,
+        scope_type: a.scope_type,
+        scope_id: a.scope_id,
+        title: a.title,
+        intent_description: a.intent_description,
+        trigger_tags: a.trigger_tags,
+        params_schema: a.params_schema,
+        author_agent_id: a.author_agent_id,
+        status: a.status,
+        stats: {
+          run_count: a.run_count,
+          helped_count: a.helped_count,
+          missed_count: a.missed_count,
+          error_count: a.error_count,
+          avg_duration_ms: Math.round(a.avg_duration_ms),
+          avg_subcalls: Number(a.avg_subcalls.toFixed(2)),
+          avg_return_tokens: Math.round(a.avg_return_tokens),
+          avg_cost_usd: Number(a.avg_cost_usd.toFixed(5)),
+        },
+      }));
+
+      return {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify({ count: payload.length, algorithms: payload }, null, 2),
+          },
+        ],
+      };
+    }
+  );
+
+  // ============================================================
+  // TOOL 10 (Part 2 Pillar 3): memory_algo_run (1-Call Recipe Execution)
+  // ============================================================
+  server.registerTool(
+    "memory_algo_run",
+    {
+      title: "Memory Algorithm Run (Execute Saved L1.5 Recipe)",
+      description:
+        "Executes a saved retrieval algorithm by slug in a single sandboxed call, recording run telemetry and watermark_seq for feedback & closed-loop replay evaluation.",
+      inputSchema: {
+        slug: z.string().min(1).describe("Algorithm slug (e.g. 'find-standing-user-conventions')"),
+        version: z.number().int().min(1).optional().describe("Optional explicit version (defaults to best promoted/verified/latest)"),
+        params: z.record(z.unknown()).optional().describe("Parameters passed to the algorithm as `params`"),
+        rlm_session_id: z.string().optional().describe("Optional persistent REPL session ID"),
+        cwd: z.string().optional().describe("Working directory to auto-resolve repo_id"),
+        repo_id: z.string().optional().describe("Normalized repo_id"),
+        caller_agent_id: z.string().optional().describe("Caller agent identifier (e.g. github-copilot, pi-roam, claude-code)"),
+      },
+    },
+    async (args) => {
+      await algorithmManager.seedBuiltInAlgorithms();
+      const scope = resolveScope(args, deps.defaultCwd);
+      try {
+        const out = await algorithmManager.runAlgorithm({
+          slug: args.slug,
+          version: args.version,
+          params: args.params ?? {},
+          rlmSessionId: args.rlm_session_id,
+          repoId: scope.repoId,
+          cwd: scope.cwd,
+          callerAgentId: args.caller_agent_id ?? "unknown",
+        });
+
+        return {
+          isError: !out.exec.ok,
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify(
+                {
+                  run_id: out.runId,
+                  slug: out.algo.slug,
+                  version: out.algo.version,
+                  status: out.algo.status,
+                  ok: out.exec.ok,
+                  result: out.result,
+                  truncated: out.exec.truncated,
+                  warning: out.exec.warning,
+                  error: out.exec.error,
+                  rlm_session_id: out.exec.rlm_session_id,
+                  state_summary: out.exec.state_summary,
+                  telemetry: out.exec.telemetry,
+                },
+                null,
+                2
+              ),
+            },
+          ],
+        };
+      } catch (err) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: "text",
+              text: `Algorithm run failed: ${err instanceof Error ? err.message : String(err)}`,
+            },
+          ],
+        };
+      }
+    }
+  );
+
+  // ============================================================
+  // TOOL 11 (Part 2 Pillar 3): memory_algo_save (Save or Evolve v1 -> v2)
+  // ============================================================
+  server.registerTool(
+    "memory_algo_save",
+    {
+      title: "Memory Algorithm Save (Save or Fork v1 -> v2)",
+      description:
+        "Validates and saves a parameterized JavaScript retrieval algorithm into shared L1.5 memory (creating v1 or incrementing to v2/v3 with parent lineage) and records an L2 provenance event.",
+      inputSchema: {
+        slug: z.string().min(2).max(80).describe("Stable lowercase slug (e.g. 'find-pr-conventions')"),
+        title: z.string().min(1).describe("Short human-readable title"),
+        intent_description: z.string().min(1).describe("High-scent description of WHEN and WHY to use this retrieval algorithm"),
+        code: z.string().min(1).describe("Parameterized async JavaScript body using `params`, `threads`, `infer`, `algos`, `utils`, `state`"),
+        params_schema: z.record(z.unknown()).optional().describe("JSON Schema describing `params`"),
+        trigger_tags: z.array(z.string()).optional().describe("Searchable tags"),
+        scope_type: z.enum(["global", "repo"]).optional().describe("'global' (cross-repo) or 'repo'"),
+        repo_id: z.string().optional().describe("Repo scope when scope_type='repo'"),
+        cwd: z.string().optional().describe("Working directory to auto-resolve repo_id"),
+        author_agent_id: z.string().min(1).describe("Inventing agent identifier (e.g. pi-roam, claude-code)"),
+        origin_seqs: z.array(z.number().int().min(1)).optional().describe("L2 seq citations where this recipe was discovered"),
+        parent_version: z.number().int().min(1).optional().describe("Explicit parent version number when evolving v1 -> v2"),
+      },
+    },
+    async (args) => {
+      const scope = resolveScope(args, deps.defaultCwd);
+      try {
+        const saved = await algorithmManager.saveAlgorithm({
+          slug: args.slug,
+          title: args.title,
+          intent_description: args.intent_description,
+          code: args.code,
+          params_schema: args.params_schema,
+          trigger_tags: args.trigger_tags,
+          scope_type: args.scope_type as AlgorithmScopeType | undefined,
+          repo_id: scope.repoId,
+          author_agent_id: args.author_agent_id,
+          origin_seqs: args.origin_seqs,
+          parent_version: args.parent_version,
+        });
+
+        return {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify(
+                {
+                  ok: true,
+                  algo_id: saved.algo_id,
+                  slug: saved.slug,
+                  version: saved.version,
+                  parent_algo_id: saved.parent_algo_id,
+                  status: saved.status,
+                  scope_type: saved.scope_type,
+                  scope_id: saved.scope_id,
+                },
+                null,
+                2
+              ),
+            },
+          ],
+        };
+      } catch (err) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: "text",
+              text: `Algorithm save rejected: ${err instanceof Error ? err.message : String(err)}`,
+            },
+          ],
+        };
+      }
+    }
+  );
+
+  // ============================================================
+  // TOOL 12 (Part 2 Pillar 3): memory_algo_feedback (Close the Loop)
+  // ============================================================
+  server.registerTool(
+    "memory_algo_feedback",
+    {
+      title: "Memory Algorithm Feedback (Fitness & Auto-Promotion)",
+      description:
+        "Scores a previous `memory_algo_run` outcome (`helped` | `missed` | `noisy`) with an optional note. Updates fitness metrics, auto-promotes/demotes across lifecycle thresholds, and creates replay eval checkpoints.",
+      inputSchema: {
+        run_id: z.number().int().min(1).describe("run_id returned by memory_algo_run"),
+        feedback: z.enum(["helped", "missed", "noisy"]).describe("Outcome rating"),
+        note: z.string().optional().describe("What worked or what was missed (used as replay checkpoint guidance for v2 evolution)"),
+      },
+    },
+    async (args) => {
+      try {
+        const res = await algorithmManager.recordFeedback({
+          runId: args.run_id,
+          feedback: args.feedback as AlgorithmFeedback,
+          note: args.note,
+        });
+
+        return {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify(
+                {
+                  ok: true,
+                  run_id: args.run_id,
+                  feedback: args.feedback,
+                  status_changed: res.statusChanged,
+                  algorithm: {
+                    algo_id: res.algo.algo_id,
+                    slug: res.algo.slug,
+                    version: res.algo.version,
+                    status: res.algo.status,
+                    run_count: res.algo.run_count,
+                    helped_count: res.algo.helped_count,
+                    missed_count: res.algo.missed_count,
+                    error_count: res.algo.error_count,
+                  },
+                },
+                null,
+                2
+              ),
+            },
+          ],
+        };
+      } catch (err) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: "text",
+              text: `Feedback failed: ${err instanceof Error ? err.message : String(err)}`,
+            },
+          ],
+        };
+      }
+    }
+  );
+
+  // ============================================================
   // MCP RESOURCES: memory://l0/current & memory://l0/{repo_id}/{branch}
   // ============================================================
   server.registerResource(
@@ -518,9 +988,11 @@ export function createMemoryMcpServer(deps: MemoryMcpDeps): McpServer {
       const latestEpisode = scope.repoId
         ? await deps.store.getLatestBranchEpisode(scope.repoId, scope.branch)
         : null;
+      const promotedAlgorithms = await deps.store.listPromotedAlgorithms(scope.repoId, 4);
       const md = renderL0Markdown({
         entries,
         latestEpisode,
+        promotedAlgorithms,
         repoId: scope.repoId,
         branch: scope.branch,
       });
@@ -556,7 +1028,14 @@ export function createMemoryMcpServer(deps: MemoryMcpDeps): McpServer {
       const latestEpisode = repoId
         ? await deps.store.getLatestBranchEpisode(repoId, branch)
         : null;
-      const md = renderL0Markdown({ entries, latestEpisode, repoId, branch });
+      const promotedAlgorithms = await deps.store.listPromotedAlgorithms(repoId, 4);
+      const md = renderL0Markdown({
+        entries,
+        latestEpisode,
+        promotedAlgorithms,
+        repoId,
+        branch,
+      });
       return {
         contents: [{ uri: uri.href, mimeType: "text/markdown", text: md }],
       };

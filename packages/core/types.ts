@@ -149,3 +149,126 @@ export interface RepoContext {
   branch: string | null;
   repoRoot: string | null;
 }
+
+// ============================================================
+// PART 2: Hybrid Vector Search, RLM Sandbox & Strange Loop
+// ============================================================
+
+export interface VectorSearchHit {
+  seq: number;
+  ts: string;
+  agent_id: string;
+  session_id: string;
+  repo_id: string | null;
+  branch: string | null;
+  event_type: EventType;
+  trust_level: TrustLevel;
+  files_touched: string[];
+  searchable_text: string;
+  snippet: string;
+  cosine_score: number;
+  score: number;
+}
+
+export interface EpisodeVectorHit {
+  episode_id: number;
+  repo_id: string | null;
+  branch: string | null;
+  agent_id: string;
+  session_id: string;
+  start_seq: number;
+  end_seq: number;
+  title: string;
+  summary: string;
+  files: string[];
+  created_at: string;
+  cosine_score: number;
+  score: number;
+}
+
+export interface EpisodeSearchHit extends EpisodeSummary {
+  episode_id: number;
+  snippet: string;
+  score: number;
+}
+
+export type AlgorithmStatus = "candidate" | "verified" | "promoted" | "deprecated";
+export type AlgorithmScopeType = "global" | "repo";
+export type AlgorithmFeedback = "helped" | "missed" | "noisy";
+
+export interface RetrievalAlgorithm {
+  algo_id: number;
+  slug: string;
+  version: number;
+  parent_algo_id: number | null;
+  scope_type: AlgorithmScopeType;
+  scope_id: string;
+  title: string;
+  intent_description: string;
+  trigger_tags: string[];
+  params_schema: Record<string, unknown>;
+  code: string;
+  author_agent_id: string;
+  origin_seqs: number[];
+  status: AlgorithmStatus;
+  run_count: number;
+  helped_count: number;
+  missed_count: number;
+  error_count: number;
+  avg_duration_ms: number;
+  avg_subcalls: number;
+  avg_return_tokens: number;
+  avg_cost_usd: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AlgorithmRunRecord {
+  run_id: number;
+  algo_id: number;
+  caller_agent_id: string;
+  repo_id: string | null;
+  params: Record<string, unknown>;
+  watermark_seq: number;
+  status: "ok" | "error" | "timeout";
+  error_message: string | null;
+  duration_ms: number;
+  subcall_count: number;
+  off_context_tokens: number;
+  return_tokens: number;
+  estimated_cost_usd: number;
+  result_preview: string | null;
+  feedback: AlgorithmFeedback | null;
+  feedback_note: string | null;
+  ts: string;
+}
+
+export interface StateSummaryEntry {
+  type: string;
+  count?: number;
+  est_tokens: number;
+  preview?: string;
+}
+
+export interface RlmTelemetry {
+  duration_ms: number;
+  subcall_count: number;
+  off_context_tokens: number;
+  return_tokens: number;
+  estimated_cost_usd: number;
+  sql_queries: number;
+  search_calls: number;
+  vec_search_calls: number;
+}
+
+export interface RlmExecResult {
+  rlm_session_id: string;
+  ok: boolean;
+  result: unknown;
+  truncated: boolean;
+  warning?: string;
+  error?: string;
+  logs: string[];
+  state_summary: Record<string, StateSummaryEntry>;
+  telemetry: RlmTelemetry;
+}

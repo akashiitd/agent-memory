@@ -9,6 +9,7 @@
   "exports": {
     ".": "./dist/packages/core/index.js",
     "./core": "./dist/packages/core/index.js",
+    "./rlm": "./dist/packages/rlm/index.js",
     "./daemon": "./dist/packages/daemon/index.js",
     "./harvesters": "./dist/packages/harvesters/index.js"
   },

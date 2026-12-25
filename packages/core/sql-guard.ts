@@ -184,3 +184,42 @@ export function enforceSqlResultBudget(
 
   return { columns, rows, truncated };
 }
+
+/**
+ * Wraps a validated read-only SELECT/WITH SQL statement with table-shadowing CTEs
+ * so all reads over L2/L1 tables are strictly clamped to `seq <= maxSeq`
+ * (zero future leakage during closed-loop replay evaluation).
+ */
+export function applyWatermarkClamping(
+  validatedSql: string,
+  maxSeq: number,
+  schemaPrefix: "main" | "public" = "main"
+): string {
+  const safeSeq = Math.max(0, Math.floor(maxSeq));
+  const prefix = schemaPrefix;
+  const clampCtes = [
+    `events AS (SELECT * FROM ${prefix}.events WHERE seq <= ${safeSeq})`,
+    `episode_summaries AS (SELECT * FROM ${prefix}.episode_summaries WHERE end_seq <= ${safeSeq})`,
+    `file_history_index AS (SELECT * FROM ${prefix}.file_history_index WHERE end_seq <= ${safeSeq})`,
+    `error_resolutions AS (SELECT * FROM ${prefix}.error_resolutions WHERE end_seq <= ${safeSeq})`,
+    `events_vec AS (SELECT * FROM ${prefix}.events_vec WHERE seq <= ${safeSeq})`,
+    `episodes_vec AS (SELECT * FROM ${prefix}.episodes_vec WHERE episode_id IN (SELECT episode_id FROM ${prefix}.episode_summaries WHERE end_seq <= ${safeSeq}))`,
+  ].join(", ");
+
+  // Handle leading comments + WITH [RECURSIVE]
+  const withRecursiveMatch = /^(\s*(?:--[^\n]*\n|\/\*[\s\S]*?\*\/\s*)*)WITH\s+RECURSIVE\s+/i.exec(
+    validatedSql
+  );
+  if (withRecursiveMatch) {
+    const rest = validatedSql.slice(withRecursiveMatch[0].length);
+    return `WITH RECURSIVE ${clampCtes}, ${rest}`;
+  }
+
+  const withMatch = /^(\s*(?:--[^\n]*\n|\/\*[\s\S]*?\*\/\s*)*)WITH\s+/i.exec(validatedSql);
+  if (withMatch) {
+    const rest = validatedSql.slice(withMatch[0].length);
+    return `WITH ${clampCtes}, ${rest}`;
+  }
+
+  return `WITH ${clampCtes} ${validatedSql}`;
+}

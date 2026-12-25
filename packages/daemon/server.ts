@@ -15,6 +15,15 @@ import {
   type MemoryStore,
   type TrustLevel,
 } from "../core/index.js";
+import {
+  AlgorithmManager,
+  ProviderManager,
+  RlmExecutor,
+  type EmbeddingProvider,
+  type ProviderRoleConfig,
+  type RlmBudgetConfig,
+  type SubModelProvider,
+} from "../rlm/index.js";
 import { BackgroundIndexer, renderL0Markdown } from "./indexer.js";
 import { createMemoryMcpServer } from "./mcp.js";
 import { WriteQueue } from "./write-queue.js";
@@ -25,10 +34,15 @@ export interface MemoryDaemonOptions {
   port?: number;
   bearerToken?: string | null;
   tokenFilePath?: string;
+  configPath?: string;
   defaultCwd?: string;
   idleMs?: number;
   batchThreshold?: number;
   allowNonLocalhost?: boolean;
+  providerManager?: ProviderManager;
+  embeddingProvider?: EmbeddingProvider | null;
+  subModelProvider?: SubModelProvider | null;
+  rlmBudget?: RlmBudgetConfig;
 }
 
 const DEFAULT_TOKEN_PATH = path.join(os.homedir(), ".agent-memory", "token");
@@ -156,6 +170,9 @@ export class MemoryDaemon {
   readonly store: MemoryStore;
   readonly indexer: BackgroundIndexer;
   readonly writeQueue: WriteQueue;
+  readonly providerManager: ProviderManager;
+  readonly rlmExecutor: RlmExecutor;
+  readonly algorithmManager: AlgorithmManager;
 
   private readonly host: string;
   private readonly requestedPort: number;
@@ -191,16 +208,67 @@ export class MemoryDaemon {
         ? options.bearerToken
         : loadTokenFromFile(options.tokenFilePath ?? DEFAULT_TOKEN_PATH);
 
+    if (options.providerManager) {
+      this.providerManager = options.providerManager;
+    } else if (
+      options.embeddingProvider !== undefined ||
+      options.subModelProvider !== undefined
+    ) {
+      this.providerManager = new ProviderManager({
+        configPath: options.configPath,
+        initialEmbeddingProvider: options.embeddingProvider ?? null,
+        initialSubModelProvider: options.subModelProvider ?? null,
+        persistChanges: Boolean(options.configPath),
+      });
+    } else {
+      this.providerManager = ProviderManager.fromEnvAndConfig({
+        configPath: options.configPath,
+      });
+    }
+
     this.indexer = new BackgroundIndexer({
       store: this.store,
       idleMs: options.idleMs,
       batchThreshold: options.batchThreshold,
+      embeddingProvider: this.providerManager.getEmbeddingProvider(),
     });
 
     this.writeQueue = new WriteQueue({
       store: this.store,
       onCommitted: (events) => this.indexer.onEventsCommitted(events),
     });
+
+    this.rlmExecutor = new RlmExecutor({
+      store: this.store,
+      embeddingProvider: this.providerManager.getEmbeddingProvider(),
+      subModelProvider: this.providerManager.getSubModelProvider(),
+      budget: options.rlmBudget,
+    });
+
+    this.algorithmManager = new AlgorithmManager({
+      store: this.store,
+      executor: this.rlmExecutor,
+      embeddingProvider: this.providerManager.getEmbeddingProvider(),
+      logProvenanceEvent: async (ev) => {
+        await this.writeQueue.enqueue([ev]);
+      },
+    });
+
+    // Live hot-swap wiring: switching providers updates REPL, algorithms, indexer, and MCP instantly
+    this.providerManager.onChange(({ subModelProvider, embeddingProvider }) => {
+      this.rlmExecutor.setSubModelProvider(subModelProvider);
+      this.rlmExecutor.setEmbeddingProvider(embeddingProvider);
+      this.algorithmManager.setEmbeddingProvider(embeddingProvider);
+      this.indexer.setEmbeddingProvider(embeddingProvider);
+    });
+  }
+
+  get embeddingProvider(): EmbeddingProvider | null {
+    return this.providerManager.getEmbeddingProvider();
+  }
+
+  get subModelProvider(): SubModelProvider | null {
+    return this.providerManager.getSubModelProvider();
   }
 
   get url(): string {
@@ -224,6 +292,8 @@ export class MemoryDaemon {
     if (this.httpServer) {
       return { host: this.host, port: this.port, url: this.url };
     }
+
+    await this.algorithmManager.seedBuiltInAlgorithms();
 
     this.httpServer = http.createServer((req, res) => {
       void this.handleHttpRequest(req, res).catch((err) => {
@@ -312,7 +382,209 @@ export class MemoryDaemon {
       return;
     }
 
+    if (pathname === "/rlm/execute" && req.method === "POST") {
+      await this.handleRlmExecutePost(req, res);
+      return;
+    }
+
+    if (pathname === "/algos" && req.method === "GET") {
+      await this.handleAlgosGet(parsedUrl, res);
+      return;
+    }
+
+    const algoRunMatch = /^\/algos\/([^/]+)\/run$/.exec(pathname);
+    if (algoRunMatch && req.method === "POST") {
+      const slug = decodeURIComponent(algoRunMatch[1]!);
+      await this.handleAlgoRunPost(slug, req, res);
+      return;
+    }
+
+    if (pathname === "/providers" && req.method === "GET") {
+      sendJson(res, 200, this.providerManager.getStatus());
+      return;
+    }
+
+    if (pathname === "/providers/switch" && req.method === "POST") {
+      await this.handleProvidersSwitchPost(req, res);
+      return;
+    }
+
+    if (pathname === "/providers/test" && req.method === "POST") {
+      await this.handleProvidersTestPost(req, res);
+      return;
+    }
+
     sendJson(res, 404, { error: `Not found: ${req.method} ${pathname}` });
+  }
+
+  private async handleProvidersSwitchPost(
+    req: IncomingMessage,
+    res: ServerResponse
+  ): Promise<void> {
+    let body: unknown;
+    try {
+      body = await readJsonBody(req);
+    } catch (err) {
+      sendJson(res, 400, { error: err instanceof Error ? err.message : "Bad request" });
+      return;
+    }
+    if (!body || typeof body !== "object") {
+      sendJson(res, 400, { error: "Expected JSON body with `rlm`, `embed`, or `profile`." });
+      return;
+    }
+    const payload = body as {
+      rlm?: ProviderRoleConfig | null;
+      embed?: ProviderRoleConfig | null;
+      profile?: string;
+      save_profile?: string;
+      persist?: boolean;
+    };
+
+    try {
+      let status;
+      if (typeof payload.profile === "string" && payload.profile.trim()) {
+        status = this.providerManager.applyProfile(payload.profile);
+      } else {
+        status = this.providerManager.switchProvider({
+          rlm: payload.rlm,
+          embed: payload.embed,
+          persist: payload.persist,
+        });
+      }
+      if (typeof payload.save_profile === "string" && payload.save_profile.trim()) {
+        status = this.providerManager.saveProfile(payload.save_profile);
+      }
+      sendJson(res, 200, { ok: true, ...status });
+    } catch (err) {
+      sendJson(res, 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
+    }
+  }
+
+  private async handleProvidersTestPost(
+    req: IncomingMessage,
+    res: ServerResponse
+  ): Promise<void> {
+    let body: unknown;
+    try {
+      body = await readJsonBody(req);
+    } catch {
+      body = {};
+    }
+    const roleRaw =
+      body && typeof body === "object" && typeof (body as { role?: unknown }).role === "string"
+        ? (body as { role: string }).role
+        : "both";
+    const role = roleRaw === "rlm" || roleRaw === "embed" ? roleRaw : "both";
+    const report = await this.providerManager.testActiveProviders(role);
+    sendJson(res, 200, { ok: true, results: report });
+  }
+
+  private async handleRlmExecutePost(
+    req: IncomingMessage,
+    res: ServerResponse
+  ): Promise<void> {
+    let body: unknown;
+    try {
+      body = await readJsonBody(req);
+    } catch (err) {
+      sendJson(res, 400, { error: err instanceof Error ? err.message : "Bad request" });
+      return;
+    }
+    if (!body || typeof body !== "object" || typeof (body as { code?: unknown }).code !== "string") {
+      sendJson(res, 400, { error: "Expected JSON body with string `code`." });
+      return;
+    }
+    const payload = body as Record<string, unknown>;
+    const cwd =
+      typeof payload.cwd === "string" && payload.cwd ? payload.cwd : this.defaultCwd;
+    const ctx = cwd ? resolveRepoContext(cwd) : { repoId: null, branch: null, repoRoot: null };
+    const repoId =
+      typeof payload.repo_id === "string" && payload.repo_id ? payload.repo_id : ctx.repoId;
+
+    const exec = await this.rlmExecutor.execute({
+      code: String(payload.code),
+      rlmSessionId:
+        typeof payload.rlm_session_id === "string" ? payload.rlm_session_id : undefined,
+      repoId,
+      cwd: cwd ?? null,
+      timeoutMs: typeof payload.timeout_ms === "number" ? payload.timeout_ms : undefined,
+      maxSubCalls: typeof payload.max_subcalls === "number" ? payload.max_subcalls : undefined,
+      resetState: payload.reset_state === true,
+    });
+    sendJson(res, exec.ok ? 200 : 422, exec);
+  }
+
+  private async handleAlgosGet(parsedUrl: URL, res: ServerResponse): Promise<void> {
+    await this.algorithmManager.seedBuiltInAlgorithms();
+    const query = parsedUrl.searchParams.get("query") ?? "";
+    const cwd = parsedUrl.searchParams.get("cwd") ?? this.defaultCwd ?? undefined;
+    const ctx = cwd ? resolveRepoContext(cwd) : { repoId: null, branch: null, repoRoot: null };
+    const repoId = parsedUrl.searchParams.get("repo_id") ?? ctx.repoId;
+    const includeCandidates = parsedUrl.searchParams.get("include_candidates") !== "false";
+    const includeDeprecated = parsedUrl.searchParams.get("include_deprecated") === "true";
+    const limit = Number(parsedUrl.searchParams.get("limit") ?? "20");
+
+    const algorithms = await this.algorithmManager.searchAlgorithms({
+      query,
+      repoId,
+      includeCandidates,
+      includeDeprecated,
+      limit: Number.isFinite(limit) ? limit : 20,
+    });
+    sendJson(res, 200, { count: algorithms.length, algorithms });
+  }
+
+  private async handleAlgoRunPost(
+    slug: string,
+    req: IncomingMessage,
+    res: ServerResponse
+  ): Promise<void> {
+    await this.algorithmManager.seedBuiltInAlgorithms();
+    let body: unknown;
+    try {
+      body = await readJsonBody(req);
+    } catch (err) {
+      sendJson(res, 400, { error: err instanceof Error ? err.message : "Bad request" });
+      return;
+    }
+    const payload = (body && typeof body === "object" ? body : {}) as Record<string, unknown>;
+    const cwd =
+      typeof payload.cwd === "string" && payload.cwd ? payload.cwd : this.defaultCwd;
+    const ctx = cwd ? resolveRepoContext(cwd) : { repoId: null, branch: null, repoRoot: null };
+    const repoId =
+      typeof payload.repo_id === "string" && payload.repo_id ? payload.repo_id : ctx.repoId;
+
+    try {
+      const out = await this.algorithmManager.runAlgorithm({
+        slug,
+        version: typeof payload.version === "number" ? payload.version : undefined,
+        params:
+          payload.params && typeof payload.params === "object"
+            ? (payload.params as Record<string, unknown>)
+            : {},
+        rlmSessionId:
+          typeof payload.rlm_session_id === "string" ? payload.rlm_session_id : undefined,
+        repoId,
+        cwd: cwd ?? null,
+        callerAgentId:
+          typeof payload.caller_agent_id === "string" ? payload.caller_agent_id : "http",
+      });
+      sendJson(res, out.exec.ok ? 200 : 422, {
+        run_id: out.runId,
+        slug: out.algo.slug,
+        version: out.algo.version,
+        status: out.algo.status,
+        ok: out.exec.ok,
+        result: out.result,
+        truncated: out.exec.truncated,
+        warning: out.exec.warning,
+        error: out.exec.error,
+        state_summary: out.exec.state_summary,
+        telemetry: out.exec.telemetry,
+      });
+    } catch (err) {
+      sendJson(res, 404, { error: err instanceof Error ? err.message : String(err) });
+    }
   }
 
   private async handleL0Get(parsedUrl: URL, res: ServerResponse): Promise<void> {
@@ -329,13 +601,26 @@ export class MemoryDaemon {
     const latestEpisode = repoId
       ? await this.store.getLatestBranchEpisode(repoId, branch)
       : null;
+    const promotedAlgorithms = await this.store.listPromotedAlgorithms(repoId, 4);
 
     if (format === "json") {
-      sendJson(res, 200, { repo_id: repoId, branch, entries, latestEpisode });
+      sendJson(res, 200, {
+        repo_id: repoId,
+        branch,
+        entries,
+        latestEpisode,
+        promotedAlgorithms,
+      });
       return;
     }
 
-    const md = renderL0Markdown({ entries, latestEpisode, repoId, branch });
+    const md = renderL0Markdown({
+      entries,
+      latestEpisode,
+      promotedAlgorithms,
+      repoId,
+      branch,
+    });
     res.writeHead(200, {
       "content-type": "text/markdown; charset=utf-8",
       "content-length": Buffer.byteLength(md),
@@ -419,6 +704,9 @@ export class MemoryDaemon {
           store: this.store,
           writeQueue: this.writeQueue,
           indexer: this.indexer,
+          providerManager: this.providerManager,
+          rlmExecutor: this.rlmExecutor,
+          algorithmManager: this.algorithmManager,
           defaultCwd: this.defaultCwd,
         });
 
@@ -447,6 +735,9 @@ export class MemoryDaemon {
           store: this.store,
           writeQueue: this.writeQueue,
           indexer: this.indexer,
+          providerManager: this.providerManager,
+          rlmExecutor: this.rlmExecutor,
+          algorithmManager: this.algorithmManager,
           defaultCwd: this.defaultCwd,
         });
         const transport = new StreamableHTTPServerTransport({

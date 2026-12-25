@@ -82,16 +82,22 @@ describe("MemoryDaemon + Streamable HTTP MCP (6 Tools + L0 Resources + Auth)", (
     const transport = new StreamableHTTPClientTransport(new URL(`${info.url}/mcp`));
     await client.connect(transport);
 
-    // 1. Verify all 6 tools are listed
+    // 1. Verify all 12 tools (6 Part 1 + 6 Part 2) are listed
     const listed = await client.listTools();
     const names = listed.tools.map((t) => t.name).sort();
     expect(names).toEqual([
+      "memory_algo_feedback",
+      "memory_algo_run",
+      "memory_algo_save",
+      "memory_algo_search",
       "memory_context",
       "memory_index",
       "memory_log",
       "memory_read",
+      "memory_rlm_execute",
       "memory_search",
       "memory_sql",
+      "memory_vec_search",
     ]);
 
     // 2. Call memory_log with L0 pin

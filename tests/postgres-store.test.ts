@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  POSTGRES_PGVECTOR_SQL,
   POSTGRES_RLS_SQL,
   POSTGRES_SCHEMA_SQL,
   PostgresMemoryStore,
@@ -39,12 +40,18 @@ describe("PostgresMemoryStore (Drop-in v2 Backend)", () => {
     return { pool, queries };
   }
 
-  it("defines full PostgreSQL DDL (pg_trgm, tsvector, LISTEN/NOTIFY, agent_reader RLS)", () => {
+  it("defines full PostgreSQL DDL (pg_trgm, tsvector, LISTEN/NOTIFY, Part 2 vectors & Strange Loop, agent_reader RLS)", () => {
     expect(POSTGRES_SCHEMA_SQL).toContain("CREATE EXTENSION IF NOT EXISTS pg_trgm");
     expect(POSTGRES_SCHEMA_SQL).toContain("fts_vec");
     expect(POSTGRES_SCHEMA_SQL).toContain("pg_notify('event_appended'");
     expect(POSTGRES_SCHEMA_SQL).toContain("gin_trgm_ops");
+    expect(POSTGRES_SCHEMA_SQL).toContain("CREATE TABLE IF NOT EXISTS events_vec");
+    expect(POSTGRES_SCHEMA_SQL).toContain("CREATE TABLE IF NOT EXISTS episodes_vec");
+    expect(POSTGRES_SCHEMA_SQL).toContain("CREATE TABLE IF NOT EXISTS retrieval_algorithms");
+    expect(POSTGRES_SCHEMA_SQL).toContain("CREATE TABLE IF NOT EXISTS retrieval_algorithm_runs");
+    expect(POSTGRES_PGVECTOR_SQL).toContain("CREATE EXTENSION IF NOT EXISTS vector");
     expect(POSTGRES_RLS_SQL).toContain("CREATE ROLE agent_reader");
+    expect(POSTGRES_RLS_SQL).toContain("retrieval_algorithms");
     expect(POSTGRES_RLS_SQL).toContain("ENABLE ROW LEVEL SECURITY");
     expect(POSTGRES_RLS_SQL).toContain("events_visibility");
   });

@@ -1,8 +1,13 @@
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import { mkdirSync } from "node:fs";
 import path from "node:path";
+import { computeAlgorithmRankScore, computeNextAlgorithmStatus } from "./algo-fitness.js";
 import { redactEvent } from "./redactor.js";
-import { enforceSqlResultBudget, validateReadOnlySql } from "./sql-guard.js";
+import {
+  applyWatermarkClamping,
+  enforceSqlResultBudget,
+  validateReadOnlySql,
+} from "./sql-guard.js";
 import type {
   GetHotCacheParams,
   GetIndexParams,
@@ -11,12 +16,21 @@ import type {
   MemoryStore,
   ReadOnlySqlParams,
   ReadRangeParams,
+  SaveAlgorithmInput,
+  SearchAlgorithmsParams,
   SearchParams,
   StoreStats,
+  VectorSearchParams,
 } from "./store.js";
 import type {
+  AlgorithmFeedback,
+  AlgorithmRunRecord,
+  AlgorithmScopeType,
+  AlgorithmStatus,
   CanonicalEvent,
+  EpisodeSearchHit,
   EpisodeSummary,
+  EpisodeVectorHit,
   ErrorResolution,
   EventType,
   FileHistoryEntry,
@@ -24,12 +38,21 @@ import type {
   HotCacheEntry,
   HotCacheStatus,
   HotCacheUpsert,
+  RetrievalAlgorithm,
   ScopeType,
   SearchHit,
   SqlQueryResult,
   TrustLevel,
+  VectorSearchHit,
   Visibility,
 } from "./types.js";
+import {
+  bufferToFloat32,
+  cosineSimilarity,
+  float32ToBuffer,
+  normalizeVector,
+  recencyWeightedScore,
+} from "./vectors.js";
 
 export const SQLITE_SCHEMA_SQL = `
 -- ============================================================
@@ -186,6 +209,121 @@ CREATE TABLE IF NOT EXISTS harvester_checkpoints (
   last_mtime_ms INTEGER NOT NULL DEFAULT 0,
   updated_at    TEXT NOT NULL
 );
+
+-- ============================================================
+-- PART 2A: VECTOR INDEXES (Hybrid Semantic + Keyword Recall)
+-- ============================================================
+
+CREATE TABLE IF NOT EXISTS events_vec (
+  seq         INTEGER PRIMARY KEY REFERENCES events(seq) ON DELETE CASCADE,
+  model       TEXT NOT NULL,
+  dim         INTEGER NOT NULL,
+  vector_blob BLOB NOT NULL,
+  updated_at  TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS episodes_vec (
+  episode_id  INTEGER PRIMARY KEY REFERENCES episode_summaries(episode_id) ON DELETE CASCADE,
+  model       TEXT NOT NULL,
+  dim         INTEGER NOT NULL,
+  vector_blob BLOB NOT NULL,
+  updated_at  TEXT NOT NULL
+);
+
+-- ============================================================
+-- PART 2B: STRANGE LOOP — RETRIEVAL ALGORITHM MEMORY (L1.5)
+-- ============================================================
+
+CREATE TABLE IF NOT EXISTS retrieval_algorithms (
+  algo_id             INTEGER PRIMARY KEY AUTOINCREMENT,
+  slug                TEXT NOT NULL,
+  version             INTEGER NOT NULL DEFAULT 1,
+  parent_algo_id      INTEGER REFERENCES retrieval_algorithms(algo_id),
+  scope_type          TEXT NOT NULL DEFAULT 'global',
+  scope_id            TEXT NOT NULL DEFAULT 'global',
+  title               TEXT NOT NULL,
+  intent_description  TEXT NOT NULL,
+  trigger_tags_json   TEXT NOT NULL DEFAULT '[]',
+  params_schema_json  TEXT NOT NULL DEFAULT '{}',
+  code                TEXT NOT NULL,
+  author_agent_id     TEXT NOT NULL,
+  origin_seqs_json    TEXT NOT NULL DEFAULT '[]',
+  status              TEXT NOT NULL DEFAULT 'candidate',
+  run_count           INTEGER NOT NULL DEFAULT 0,
+  helped_count        INTEGER NOT NULL DEFAULT 0,
+  missed_count        INTEGER NOT NULL DEFAULT 0,
+  error_count         INTEGER NOT NULL DEFAULT 0,
+  avg_duration_ms     REAL NOT NULL DEFAULT 0,
+  avg_subcalls        REAL NOT NULL DEFAULT 0,
+  avg_return_tokens   REAL NOT NULL DEFAULT 0,
+  avg_cost_usd        REAL NOT NULL DEFAULT 0,
+  created_at          TEXT NOT NULL,
+  updated_at          TEXT NOT NULL,
+  UNIQUE(slug, version)
+);
+
+CREATE INDEX IF NOT EXISTS idx_algos_slug_status
+  ON retrieval_algorithms (slug, status, version DESC);
+CREATE INDEX IF NOT EXISTS idx_algos_scope_status
+  ON retrieval_algorithms (scope_type, scope_id, status, helped_count DESC);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS retrieval_algorithms_fts USING fts5(
+  slug,
+  title,
+  intent_description,
+  trigger_tags_json,
+  content='retrieval_algorithms',
+  content_rowid='algo_id',
+  tokenize='porter unicode61'
+);
+
+CREATE TRIGGER IF NOT EXISTS retrieval_algorithms_ai AFTER INSERT ON retrieval_algorithms BEGIN
+  INSERT INTO retrieval_algorithms_fts(rowid, slug, title, intent_description, trigger_tags_json)
+  VALUES (new.algo_id, new.slug, new.title, new.intent_description, new.trigger_tags_json);
+END;
+
+CREATE TRIGGER IF NOT EXISTS retrieval_algorithms_au AFTER UPDATE ON retrieval_algorithms BEGIN
+  INSERT INTO retrieval_algorithms_fts(retrieval_algorithms_fts, rowid, slug, title, intent_description, trigger_tags_json)
+  VALUES ('delete', old.algo_id, old.slug, old.title, old.intent_description, old.trigger_tags_json);
+  INSERT INTO retrieval_algorithms_fts(rowid, slug, title, intent_description, trigger_tags_json)
+  VALUES (new.algo_id, new.slug, new.title, new.intent_description, new.trigger_tags_json);
+END;
+
+CREATE TRIGGER IF NOT EXISTS retrieval_algorithms_ad AFTER DELETE ON retrieval_algorithms BEGIN
+  INSERT INTO retrieval_algorithms_fts(retrieval_algorithms_fts, rowid, slug, title, intent_description, trigger_tags_json)
+  VALUES ('delete', old.algo_id, old.slug, old.title, old.intent_description, old.trigger_tags_json);
+END;
+
+CREATE TABLE IF NOT EXISTS retrieval_algorithms_vec (
+  algo_id     INTEGER PRIMARY KEY REFERENCES retrieval_algorithms(algo_id) ON DELETE CASCADE,
+  model       TEXT NOT NULL,
+  dim         INTEGER NOT NULL,
+  vector_blob BLOB NOT NULL,
+  updated_at  TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS retrieval_algorithm_runs (
+  run_id              INTEGER PRIMARY KEY AUTOINCREMENT,
+  algo_id             INTEGER NOT NULL REFERENCES retrieval_algorithms(algo_id) ON DELETE CASCADE,
+  caller_agent_id     TEXT NOT NULL,
+  repo_id             TEXT,
+  params_json         TEXT NOT NULL DEFAULT '{}',
+  watermark_seq       INTEGER NOT NULL,
+  status              TEXT NOT NULL,
+  error_message       TEXT,
+  duration_ms         INTEGER NOT NULL,
+  subcall_count       INTEGER NOT NULL DEFAULT 0,
+  off_context_tokens  INTEGER NOT NULL DEFAULT 0,
+  return_tokens       INTEGER NOT NULL DEFAULT 0,
+  estimated_cost_usd  REAL NOT NULL DEFAULT 0,
+  result_preview      TEXT,
+  feedback            TEXT,
+  feedback_note       TEXT,
+  ts                  TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_algo_runs_algo ON retrieval_algorithm_runs (algo_id, ts DESC);
+CREATE INDEX IF NOT EXISTS idx_algo_runs_fb   ON retrieval_algorithm_runs (feedback, ts DESC);
 `;
 
 export function toSafeFts5Query(raw: string): string {
@@ -298,11 +436,116 @@ function mapEventRow(row: RawEventRow): CanonicalEvent {
 export interface SqliteMemoryStoreOptions {
   dbPath: string;
   busyTimeoutMs?: number;
+  sqliteVecPath?: string;
   onEventsAppended?: (events: CanonicalEvent[]) => void;
+}
+
+interface RawAlgorithmRow {
+  algo_id: number;
+  slug: string;
+  version: number;
+  parent_algo_id: number | null;
+  scope_type: string;
+  scope_id: string;
+  title: string;
+  intent_description: string;
+  trigger_tags_json: string;
+  params_schema_json: string;
+  code: string;
+  author_agent_id: string;
+  origin_seqs_json: string;
+  status: string;
+  run_count: number;
+  helped_count: number;
+  missed_count: number;
+  error_count: number;
+  avg_duration_ms: number;
+  avg_subcalls: number;
+  avg_return_tokens: number;
+  avg_cost_usd: number;
+  created_at: string;
+  updated_at: string;
+}
+
+function mapAlgorithmRow(r: RawAlgorithmRow): RetrievalAlgorithm {
+  return {
+    algo_id: Number(r.algo_id),
+    slug: r.slug,
+    version: Number(r.version),
+    parent_algo_id: r.parent_algo_id === null ? null : Number(r.parent_algo_id),
+    scope_type: r.scope_type as AlgorithmScopeType,
+    scope_id: r.scope_id,
+    title: r.title,
+    intent_description: r.intent_description,
+    trigger_tags: safeParseJsonArray<string>(r.trigger_tags_json),
+    params_schema: safeParseJsonObject(r.params_schema_json),
+    code: r.code,
+    author_agent_id: r.author_agent_id,
+    origin_seqs: safeParseJsonArray<number>(r.origin_seqs_json).map(Number),
+    status: r.status as AlgorithmStatus,
+    run_count: Number(r.run_count),
+    helped_count: Number(r.helped_count),
+    missed_count: Number(r.missed_count),
+    error_count: Number(r.error_count),
+    avg_duration_ms: Number(r.avg_duration_ms),
+    avg_subcalls: Number(r.avg_subcalls),
+    avg_return_tokens: Number(r.avg_return_tokens),
+    avg_cost_usd: Number(r.avg_cost_usd),
+    created_at: r.created_at,
+    updated_at: r.updated_at,
+  };
+}
+
+interface RawAlgorithmRunRow {
+  run_id: number;
+  algo_id: number;
+  caller_agent_id: string;
+  repo_id: string | null;
+  params_json: string;
+  watermark_seq: number;
+  status: string;
+  error_message: string | null;
+  duration_ms: number;
+  subcall_count: number;
+  off_context_tokens: number;
+  return_tokens: number;
+  estimated_cost_usd: number;
+  result_preview: string | null;
+  feedback: string | null;
+  feedback_note: string | null;
+  ts: string;
+}
+
+function mapAlgorithmRunRow(r: RawAlgorithmRunRow): AlgorithmRunRecord {
+  return {
+    run_id: Number(r.run_id),
+    algo_id: Number(r.algo_id),
+    caller_agent_id: r.caller_agent_id,
+    repo_id: r.repo_id ?? null,
+    params: safeParseJsonObject(r.params_json),
+    watermark_seq: Number(r.watermark_seq),
+    status: r.status as "ok" | "error" | "timeout",
+    error_message: r.error_message ?? null,
+    duration_ms: Number(r.duration_ms),
+    subcall_count: Number(r.subcall_count),
+    off_context_tokens: Number(r.off_context_tokens),
+    return_tokens: Number(r.return_tokens),
+    estimated_cost_usd: Number(r.estimated_cost_usd),
+    result_preview: r.result_preview ?? null,
+    feedback: (r.feedback as AlgorithmFeedback | null) ?? null,
+    feedback_note: r.feedback_note ?? null,
+    ts: r.ts,
+  };
+}
+
+function makeSnippet(text: string, maxLen = 220): string {
+  const clean = text.replace(/\s+/g, " ").trim();
+  return clean.length > maxLen ? `${clean.slice(0, maxLen - 1)}…` : clean;
 }
 
 export class SqliteMemoryStore implements MemoryStore {
   readonly dbPath: string;
+  readonly sqliteVecLoaded: boolean;
   private readonly db: DatabaseSync;
   private readonly isMemoryDb: boolean;
   private readonly onEventsAppended?: (events: CanonicalEvent[]) => void;
@@ -318,7 +561,22 @@ export class SqliteMemoryStore implements MemoryStore {
     }
 
     const busyTimeout = opts.busyTimeoutMs ?? 5000;
-    this.db = new DatabaseSync(opts.dbPath, { timeout: busyTimeout });
+    const vecExtPath = opts.sqliteVecPath ?? process.env.AGENT_MEMORY_SQLITE_VEC_PATH;
+    this.db = new DatabaseSync(opts.dbPath, {
+      timeout: busyTimeout,
+      allowExtension: Boolean(vecExtPath),
+    });
+
+    let vecLoaded = false;
+    if (vecExtPath) {
+      try {
+        this.db.loadExtension(vecExtPath);
+        vecLoaded = true;
+      } catch {
+        vecLoaded = false;
+      }
+    }
+    this.sqliteVecLoaded = vecLoaded;
 
     if (!this.isMemoryDb) {
       this.db.exec("PRAGMA journal_mode = WAL;");
@@ -355,6 +613,18 @@ export class SqliteMemoryStore implements MemoryStore {
     const staleL0Row = this.db
       .prepare("SELECT COUNT(*) as cnt FROM hot_cache WHERE status = 'stale'")
       .get() as { cnt: number };
+    const evVecRow = this.db
+      .prepare("SELECT COUNT(*) as cnt FROM events_vec")
+      .get() as { cnt: number };
+    const epVecRow = this.db
+      .prepare("SELECT COUNT(*) as cnt FROM episodes_vec")
+      .get() as { cnt: number };
+    const algoRow = this.db
+      .prepare("SELECT COUNT(*) as cnt FROM retrieval_algorithms")
+      .get() as { cnt: number };
+    const promotedAlgoRow = this.db
+      .prepare("SELECT COUNT(*) as cnt FROM retrieval_algorithms WHERE status = 'promoted'")
+      .get() as { cnt: number };
 
     return {
       totalEvents: Number(eventsRow.cnt),
@@ -365,6 +635,10 @@ export class SqliteMemoryStore implements MemoryStore {
       activeHotCache: Number(activeL0Row.cnt),
       staleHotCache: Number(staleL0Row.cnt),
       latestSeq: Number(eventsRow.latest),
+      totalEventVectors: Number(evVecRow.cnt),
+      totalEpisodeVectors: Number(epVecRow.cnt),
+      totalAlgorithms: Number(algoRow.cnt),
+      promotedAlgorithms: Number(promotedAlgoRow.cnt),
     };
   }
 
@@ -459,8 +733,12 @@ export class SqliteMemoryStore implements MemoryStore {
 
   async readRange(params: ReadRangeParams): Promise<CanonicalEvent[]> {
     const limit = Math.max(1, Math.min(params.limit ?? 200, 1000));
+    const effectiveToSeq =
+      params.maxSeq !== undefined ? Math.min(params.toSeq, params.maxSeq) : params.toSeq;
+    if (effectiveToSeq < params.fromSeq) return [];
+
     const where: string[] = ["seq >= ? AND seq <= ?"];
-    const args: SQLInputValue[] = [params.fromSeq, params.toSeq];
+    const args: SQLInputValue[] = [params.fromSeq, effectiveToSeq];
 
     if (params.sessionId) {
       where.push("session_id = ?");
@@ -495,9 +773,13 @@ export class SqliteMemoryStore implements MemoryStore {
     sql: string,
     params?: ReadOnlySqlParams
   ): Promise<SqlQueryResult> {
-    const cleanSql = validateReadOnlySql(sql);
-    const maxRows = Math.max(1, Math.min(params?.maxRows ?? 100, 500));
-    const maxBytes = Math.max(1024, Math.min(params?.maxBytes ?? 32 * 1024, 128 * 1024));
+    const validatedSql = validateReadOnlySql(sql);
+    const cleanSql =
+      params?.maxSeq !== undefined
+        ? applyWatermarkClamping(validatedSql, params.maxSeq, "main")
+        : validatedSql;
+    const maxRows = Math.max(1, Math.min(params?.maxRows ?? 100, 2000));
+    const maxBytes = Math.max(1024, Math.min(params?.maxBytes ?? 32 * 1024, 4 * 1024 * 1024));
     const timeoutMs = Math.max(250, Math.min(params?.timeoutMs ?? 3000, 10000));
 
     let roDb: DatabaseSync | null = null;
@@ -1110,6 +1392,11 @@ export class SqliteMemoryStore implements MemoryStore {
       args.push(...params.eventTypes);
     }
 
+    if (params.maxSeq !== undefined) {
+      where.push("e.seq <= ?");
+      args.push(params.maxSeq);
+    }
+
     args.push(limit);
 
     const sql = `
@@ -1172,6 +1459,878 @@ export class SqliteMemoryStore implements MemoryStore {
       snippet: r.snippet,
       score: Number(r.score),
     }));
+  }
+
+  async searchEpisodes(params: SearchParams): Promise<EpisodeSearchHit[]> {
+    const limit = Math.max(1, Math.min(params.limit ?? 20, 100));
+    const ftsQuery = toSafeFts5Query(params.query);
+    if (!ftsQuery) return [];
+
+    const where: string[] = ["episodes_fts MATCH ?"];
+    const args: SQLInputValue[] = [ftsQuery];
+
+    if (!params.allRepos && params.repoId) {
+      where.push("(ep.repo_id = ? OR ep.repo_id IS NULL)");
+      args.push(params.repoId);
+    }
+    if (params.agentId) {
+      where.push("ep.agent_id = ?");
+      args.push(params.agentId);
+    }
+    if (params.maxSeq !== undefined) {
+      where.push("ep.end_seq <= ?");
+      args.push(params.maxSeq);
+    }
+    args.push(limit);
+
+    const sql = `
+      SELECT
+        ep.episode_id,
+        ep.repo_id,
+        ep.branch,
+        ep.agent_id,
+        ep.session_id,
+        ep.start_seq,
+        ep.end_seq,
+        ep.title,
+        ep.summary,
+        ep.files_json,
+        ep.created_at,
+        snippet(episodes_fts, 1, '[', ']', '...', 18) as snippet,
+        bm25(episodes_fts) as score
+      FROM episodes_fts
+      JOIN episode_summaries ep ON ep.episode_id = episodes_fts.rowid
+      WHERE ${where.join(" AND ")}
+      ORDER BY score ASC, ep.end_seq DESC
+      LIMIT ?
+    `;
+
+    let rows: Array<{
+      episode_id: number;
+      repo_id: string | null;
+      branch: string | null;
+      agent_id: string;
+      session_id: string;
+      start_seq: number;
+      end_seq: number;
+      title: string;
+      summary: string;
+      files_json: string;
+      created_at: string;
+      snippet: string;
+      score: number;
+    }>;
+
+    try {
+      rows = this.db.prepare(sql).all(...args) as typeof rows;
+    } catch {
+      const fallbackArgs = [...args];
+      fallbackArgs[0] = `"${params.query.replace(/"/g, " ").trim()}"`;
+      try {
+        rows = this.db.prepare(sql).all(...fallbackArgs) as typeof rows;
+      } catch {
+        return [];
+      }
+    }
+
+    return rows.map((r) => ({
+      episode_id: Number(r.episode_id),
+      repo_id: r.repo_id ?? null,
+      branch: r.branch ?? null,
+      agent_id: r.agent_id,
+      session_id: r.session_id,
+      start_seq: Number(r.start_seq),
+      end_seq: Number(r.end_seq),
+      title: r.title,
+      summary: r.summary,
+      files: safeParseJsonArray<string>(r.files_json),
+      created_at: r.created_at,
+      snippet: r.snippet,
+      score: Number(r.score),
+    }));
+  }
+
+  // ============================================================
+  // Part 2 Pillar 1: Vector Storage & Semantic Search
+  // ============================================================
+
+  async upsertEventVectors(
+    entries: Array<{ seq: number; model: string; vector: Float32Array }>
+  ): Promise<void> {
+    if (entries.length === 0) return;
+    const nowIso = new Date().toISOString();
+    const stmt = this.db.prepare(`
+      INSERT INTO events_vec (seq, model, dim, vector_blob, updated_at)
+      VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(seq) DO UPDATE SET
+        model = excluded.model,
+        dim = excluded.dim,
+        vector_blob = excluded.vector_blob,
+        updated_at = excluded.updated_at
+    `);
+
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      for (const e of entries) {
+        const norm = normalizeVector(e.vector);
+        stmt.run(e.seq, e.model, norm.length, float32ToBuffer(norm), nowIso);
+      }
+      this.db.exec("COMMIT");
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
+    }
+  }
+
+  async upsertEpisodeVectors(
+    entries: Array<{ episodeId: number; model: string; vector: Float32Array }>
+  ): Promise<void> {
+    if (entries.length === 0) return;
+    const nowIso = new Date().toISOString();
+    const stmt = this.db.prepare(`
+      INSERT INTO episodes_vec (episode_id, model, dim, vector_blob, updated_at)
+      VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(episode_id) DO UPDATE SET
+        model = excluded.model,
+        dim = excluded.dim,
+        vector_blob = excluded.vector_blob,
+        updated_at = excluded.updated_at
+    `);
+
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      for (const e of entries) {
+        const norm = normalizeVector(e.vector);
+        stmt.run(e.episodeId, e.model, norm.length, float32ToBuffer(norm), nowIso);
+      }
+      this.db.exec("COMMIT");
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
+    }
+  }
+
+  async upsertAlgorithmVector(entry: {
+    algoId: number;
+    model: string;
+    vector: Float32Array;
+  }): Promise<void> {
+    const nowIso = new Date().toISOString();
+    const norm = normalizeVector(entry.vector);
+    this.db
+      .prepare(`
+        INSERT INTO retrieval_algorithms_vec (algo_id, model, dim, vector_blob, updated_at)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(algo_id) DO UPDATE SET
+          model = excluded.model,
+          dim = excluded.dim,
+          vector_blob = excluded.vector_blob,
+          updated_at = excluded.updated_at
+      `)
+      .run(entry.algoId, entry.model, norm.length, float32ToBuffer(norm), nowIso);
+  }
+
+  async vectorSearchEvents(params: VectorSearchParams): Promise<VectorSearchHit[]> {
+    const limit = Math.max(1, Math.min(params.limit ?? 20, 200));
+    const queryVec = normalizeVector(params.queryVector);
+    if (queryVec.length === 0) return [];
+
+    const where: string[] = ["v.dim = ?"];
+    const args: SQLInputValue[] = [queryVec.length];
+
+    if (params.model) {
+      where.push("v.model = ?");
+      args.push(params.model);
+    }
+    if (!params.allRepos && params.repoId) {
+      where.push("(e.repo_id = ? OR e.repo_id IS NULL)");
+      args.push(params.repoId);
+    }
+    if (params.agentId) {
+      where.push("e.agent_id = ?");
+      args.push(params.agentId);
+    }
+    if (params.eventTypes && params.eventTypes.length > 0) {
+      const ph = params.eventTypes.map(() => "?").join(", ");
+      where.push(`e.event_type IN (${ph})`);
+      args.push(...params.eventTypes);
+    }
+    if (params.maxSeq !== undefined) {
+      where.push("e.seq <= ?");
+      args.push(params.maxSeq);
+    }
+
+    const sql = `
+      SELECT
+        e.seq, e.ts, e.agent_id, e.session_id, e.repo_id, e.branch,
+        e.event_type, e.trust_level, e.files_json, e.searchable_text,
+        v.vector_blob
+      FROM events_vec v
+      JOIN events e ON e.seq = v.seq
+      WHERE ${where.join(" AND ")}
+    `;
+
+    const rows = this.db.prepare(sql).all(...args) as Array<{
+      seq: number;
+      ts: string;
+      agent_id: string;
+      session_id: string;
+      repo_id: string | null;
+      branch: string | null;
+      event_type: string;
+      trust_level: string;
+      files_json: string;
+      searchable_text: string;
+      vector_blob: Uint8Array;
+    }>;
+
+    const nowMs = Date.now();
+    const scored: VectorSearchHit[] = [];
+
+    for (const r of rows) {
+      const vec = bufferToFloat32(r.vector_blob);
+      const cosine = cosineSimilarity(queryVec, vec);
+      const score = recencyWeightedScore({
+        cosineSim: cosine,
+        tsIso: r.ts,
+        recencyWeight: params.recencyWeight,
+        halfLifeDays: params.halfLifeDays,
+        nowMs,
+      });
+      scored.push({
+        seq: Number(r.seq),
+        ts: r.ts,
+        agent_id: r.agent_id,
+        session_id: r.session_id,
+        repo_id: r.repo_id ?? null,
+        branch: r.branch ?? null,
+        event_type: r.event_type as EventType,
+        trust_level: r.trust_level as TrustLevel,
+        files_touched: safeParseJsonArray<string>(r.files_json),
+        searchable_text: r.searchable_text,
+        snippet: makeSnippet(r.searchable_text),
+        cosine_score: cosine,
+        score,
+      });
+    }
+
+    scored.sort((a, b) => b.score - a.score || b.seq - a.seq);
+    return scored.slice(0, limit);
+  }
+
+  async vectorSearchEpisodes(params: VectorSearchParams): Promise<EpisodeVectorHit[]> {
+    const limit = Math.max(1, Math.min(params.limit ?? 20, 200));
+    const queryVec = normalizeVector(params.queryVector);
+    if (queryVec.length === 0) return [];
+
+    const where: string[] = ["v.dim = ?"];
+    const args: SQLInputValue[] = [queryVec.length];
+
+    if (params.model) {
+      where.push("v.model = ?");
+      args.push(params.model);
+    }
+    if (!params.allRepos && params.repoId) {
+      where.push("(ep.repo_id = ? OR ep.repo_id IS NULL)");
+      args.push(params.repoId);
+    }
+    if (params.agentId) {
+      where.push("ep.agent_id = ?");
+      args.push(params.agentId);
+    }
+    if (params.maxSeq !== undefined) {
+      where.push("ep.end_seq <= ?");
+      args.push(params.maxSeq);
+    }
+
+    const sql = `
+      SELECT
+        ep.episode_id, ep.repo_id, ep.branch, ep.agent_id, ep.session_id,
+        ep.start_seq, ep.end_seq, ep.title, ep.summary, ep.files_json, ep.created_at,
+        v.vector_blob
+      FROM episodes_vec v
+      JOIN episode_summaries ep ON ep.episode_id = v.episode_id
+      WHERE ${where.join(" AND ")}
+    `;
+
+    const rows = this.db.prepare(sql).all(...args) as Array<{
+      episode_id: number;
+      repo_id: string | null;
+      branch: string | null;
+      agent_id: string;
+      session_id: string;
+      start_seq: number;
+      end_seq: number;
+      title: string;
+      summary: string;
+      files_json: string;
+      created_at: string;
+      vector_blob: Uint8Array;
+    }>;
+
+    const nowMs = Date.now();
+    const scored: EpisodeVectorHit[] = [];
+
+    for (const r of rows) {
+      const vec = bufferToFloat32(r.vector_blob);
+      const cosine = cosineSimilarity(queryVec, vec);
+      const score = recencyWeightedScore({
+        cosineSim: cosine,
+        tsIso: r.created_at,
+        recencyWeight: params.recencyWeight,
+        halfLifeDays: params.halfLifeDays,
+        nowMs,
+      });
+      scored.push({
+        episode_id: Number(r.episode_id),
+        repo_id: r.repo_id ?? null,
+        branch: r.branch ?? null,
+        agent_id: r.agent_id,
+        session_id: r.session_id,
+        start_seq: Number(r.start_seq),
+        end_seq: Number(r.end_seq),
+        title: r.title,
+        summary: r.summary,
+        files: safeParseJsonArray<string>(r.files_json),
+        created_at: r.created_at,
+        cosine_score: cosine,
+        score,
+      });
+    }
+
+    scored.sort((a, b) => b.score - a.score || b.end_seq - a.end_seq);
+    return scored.slice(0, limit);
+  }
+
+  async getEventsMissingVectors(model: string, limit = 100): Promise<CanonicalEvent[]> {
+    const safeLimit = Math.max(1, Math.min(limit, 1000));
+    const rows = this.db
+      .prepare(`
+        SELECT e.*
+        FROM events e
+        LEFT JOIN events_vec v ON v.seq = e.seq AND v.model = ?
+        WHERE v.seq IS NULL AND length(trim(e.searchable_text)) > 0
+        ORDER BY e.seq ASC
+        LIMIT ?
+      `)
+      .all(model, safeLimit) as unknown as RawEventRow[];
+    return rows.map(mapEventRow);
+  }
+
+  async getEpisodesMissingVectors(model: string, limit = 100): Promise<EpisodeSummary[]> {
+    const safeLimit = Math.max(1, Math.min(limit, 1000));
+    const rows = this.db
+      .prepare(`
+        SELECT ep.*
+        FROM episode_summaries ep
+        LEFT JOIN episodes_vec v ON v.episode_id = ep.episode_id AND v.model = ?
+        WHERE v.episode_id IS NULL
+        ORDER BY ep.episode_id ASC
+        LIMIT ?
+      `)
+      .all(model, safeLimit) as Array<{
+      episode_id: number;
+      repo_id: string | null;
+      branch: string | null;
+      agent_id: string;
+      session_id: string;
+      start_seq: number;
+      end_seq: number;
+      title: string;
+      summary: string;
+      files_json: string;
+      created_at: string;
+    }>;
+
+    return rows.map((r) => ({
+      episode_id: Number(r.episode_id),
+      repo_id: r.repo_id ?? null,
+      branch: r.branch ?? null,
+      agent_id: r.agent_id,
+      session_id: r.session_id,
+      start_seq: Number(r.start_seq),
+      end_seq: Number(r.end_seq),
+      title: r.title,
+      summary: r.summary,
+      files: safeParseJsonArray<string>(r.files_json),
+      created_at: r.created_at,
+    }));
+  }
+
+  // ============================================================
+  // Part 2 Pillar 3: Strange-Loop Retrieval Algorithms (L1.5)
+  // ============================================================
+
+  async saveRetrievalAlgorithm(input: SaveAlgorithmInput): Promise<RetrievalAlgorithm> {
+    const nowIso = new Date().toISOString();
+    const scopeType: AlgorithmScopeType = input.scope_type ?? "global";
+    const scopeId = scopeType === "global" ? "global" : (input.scope_id || "global");
+
+    let version = input.version;
+    if (version === undefined) {
+      const row = this.db
+        .prepare("SELECT COALESCE(MAX(version), 0) as max_v FROM retrieval_algorithms WHERE slug = ?")
+        .get(input.slug) as { max_v: number };
+      version = Number(row.max_v) + 1;
+    }
+
+    const res = this.db
+      .prepare(`
+        INSERT INTO retrieval_algorithms (
+          slug, version, parent_algo_id, scope_type, scope_id,
+          title, intent_description, trigger_tags_json, params_schema_json,
+          code, author_agent_id, origin_seqs_json, status,
+          created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `)
+      .run(
+        input.slug,
+        version,
+        input.parent_algo_id ?? null,
+        scopeType,
+        scopeId,
+        input.title,
+        input.intent_description,
+        JSON.stringify(input.trigger_tags ?? []),
+        JSON.stringify(input.params_schema ?? {}),
+        input.code,
+        input.author_agent_id,
+        JSON.stringify(input.origin_seqs ?? []),
+        input.status ?? "candidate",
+        nowIso,
+        nowIso
+      );
+
+    const algoId = Number(res.lastInsertRowid);
+    const saved = await this.getRetrievalAlgorithmById(algoId);
+    if (!saved) {
+      throw new Error(`Failed to reload saved retrieval algorithm #${algoId}`);
+    }
+    return saved;
+  }
+
+  async getRetrievalAlgorithm(
+    slug: string,
+    version?: number
+  ): Promise<RetrievalAlgorithm | null> {
+    if (version !== undefined) {
+      const row = this.db
+        .prepare("SELECT * FROM retrieval_algorithms WHERE slug = ? AND version = ?")
+        .get(slug, version) as RawAlgorithmRow | undefined;
+      return row ? mapAlgorithmRow(row) : null;
+    }
+
+    // Prefer latest promoted -> latest verified -> latest candidate -> latest overall
+    const row = this.db
+      .prepare(`
+        SELECT * FROM retrieval_algorithms
+        WHERE slug = ?
+        ORDER BY
+          CASE status
+            WHEN 'promoted' THEN 1
+            WHEN 'verified' THEN 2
+            WHEN 'candidate' THEN 3
+            ELSE 4
+          END ASC,
+          version DESC
+        LIMIT 1
+      `)
+      .get(slug) as RawAlgorithmRow | undefined;
+    return row ? mapAlgorithmRow(row) : null;
+  }
+
+  async getRetrievalAlgorithmById(algoId: number): Promise<RetrievalAlgorithm | null> {
+    const row = this.db
+      .prepare("SELECT * FROM retrieval_algorithms WHERE algo_id = ?")
+      .get(algoId) as RawAlgorithmRow | undefined;
+    return row ? mapAlgorithmRow(row) : null;
+  }
+
+  async searchRetrievalAlgorithms(
+    params: SearchAlgorithmsParams
+  ): Promise<RetrievalAlgorithm[]> {
+    const limit = Math.max(1, Math.min(params.limit ?? 10, 50));
+    const allowedStatuses: AlgorithmStatus[] = ["promoted", "verified"];
+    if (params.includeCandidates ?? true) allowedStatuses.push("candidate");
+    if (params.includeDeprecated) allowedStatuses.push("deprecated");
+
+    const statusPlaceholders = allowedStatuses.map(() => "?").join(", ");
+    const scopeClause = params.repoId
+      ? "(a.scope_type = 'global' OR (a.scope_type = 'repo' AND a.scope_id = ?))"
+      : "1 = 1";
+
+    const queryText = params.query.trim();
+    const relevanceById = new Map<number, number>();
+    const algosById = new Map<number, RetrievalAlgorithm>();
+
+    // 1. FTS5 search if query text is present
+    if (queryText) {
+      const ftsQuery = toSafeFts5Query(queryText);
+      if (ftsQuery) {
+        const ftsArgs: SQLInputValue[] = [ftsQuery, ...allowedStatuses];
+        if (params.repoId) ftsArgs.push(params.repoId);
+        const ftsSql = `
+          SELECT a.*, bm25(retrieval_algorithms_fts) as fts_score
+          FROM retrieval_algorithms_fts
+          JOIN retrieval_algorithms a ON a.algo_id = retrieval_algorithms_fts.rowid
+          WHERE retrieval_algorithms_fts MATCH ?
+            AND a.status IN (${statusPlaceholders})
+            AND ${scopeClause}
+          ORDER BY fts_score ASC
+          LIMIT 50
+        `;
+        try {
+          const rows = this.db.prepare(ftsSql).all(...ftsArgs) as unknown as Array<
+            RawAlgorithmRow & { fts_score: number }
+          >;
+          for (const r of rows) {
+            const algo = mapAlgorithmRow(r);
+            algosById.set(algo.algo_id, algo);
+            // BM25 is negative/smaller-is-better in SQLite; map to (0, 1]
+            const normFts = 1 / (1 + Math.max(0, 10 + Number(r.fts_score)));
+            relevanceById.set(algo.algo_id, Math.max(relevanceById.get(algo.algo_id) ?? 0, normFts));
+          }
+        } catch {
+          // Ignore FTS syntax issues; fall through to token/vector scan
+        }
+      }
+    }
+
+    // 2. Vector similarity over retrieval_algorithms_vec (if queryVector supplied)
+    if (params.queryVector && params.queryVector.length > 0) {
+      const qv = normalizeVector(params.queryVector);
+      const vecArgs: SQLInputValue[] = [qv.length, ...allowedStatuses];
+      if (params.repoId) vecArgs.push(params.repoId);
+      const vecRows = this.db
+        .prepare(`
+          SELECT a.*, v.vector_blob
+          FROM retrieval_algorithms_vec v
+          JOIN retrieval_algorithms a ON a.algo_id = v.algo_id
+          WHERE v.dim = ?
+            AND a.status IN (${statusPlaceholders})
+            AND ${scopeClause}
+        `)
+        .all(...vecArgs) as unknown as Array<RawAlgorithmRow & { vector_blob: Uint8Array }>;
+
+      for (const r of vecRows) {
+        const algo = mapAlgorithmRow(r);
+        algosById.set(algo.algo_id, algo);
+        const sim = Math.max(0, cosineSimilarity(qv, bufferToFloat32(r.vector_blob)));
+        relevanceById.set(
+          algo.algo_id,
+          Math.max(relevanceById.get(algo.algo_id) ?? 0, sim)
+        );
+      }
+    }
+
+    // 3. Fallback scan for empty query or substring/tag match when FTS/vec missed
+    if (algosById.size === 0) {
+      const scanArgs: SQLInputValue[] = [...allowedStatuses];
+      if (params.repoId) scanArgs.push(params.repoId);
+      const allRows = this.db
+        .prepare(`
+          SELECT a.* FROM retrieval_algorithms a
+          WHERE a.status IN (${statusPlaceholders})
+            AND ${scopeClause}
+          ORDER BY a.helped_count DESC, a.version DESC
+          LIMIT 100
+        `)
+        .all(...scanArgs) as unknown as RawAlgorithmRow[];
+
+      const terms = queryText
+        .toLowerCase()
+        .split(/[^a-z0-9_-]+/)
+        .filter((t) => t.length >= 2);
+
+      for (const r of allRows) {
+        const algo = mapAlgorithmRow(r);
+        if (terms.length === 0) {
+          algosById.set(algo.algo_id, algo);
+          relevanceById.set(algo.algo_id, 0.5);
+        } else {
+          const hay = `${algo.slug} ${algo.title} ${algo.intent_description} ${algo.trigger_tags.join(" ")}`.toLowerCase();
+          const matched = terms.filter((t) => hay.includes(t)).length;
+          if (matched > 0) {
+            algosById.set(algo.algo_id, algo);
+            relevanceById.set(algo.algo_id, matched / terms.length);
+          }
+        }
+      }
+    }
+
+    const ranked = Array.from(algosById.values())
+      .map((algo) => ({
+        algo,
+        score: computeAlgorithmRankScore(algo, relevanceById.get(algo.algo_id) ?? 0),
+      }))
+      .sort((a, b) => b.score - a.score || b.algo.version - a.algo.version);
+
+    return ranked.slice(0, limit).map((x) => x.algo);
+  }
+
+  async listPromotedAlgorithms(
+    repoId?: string | null,
+    limit = 5
+  ): Promise<RetrievalAlgorithm[]> {
+    const safeLimit = Math.max(1, Math.min(limit, 20));
+    const args: SQLInputValue[] = [];
+    let scopeSql = "scope_type = 'global'";
+    if (repoId) {
+      scopeSql = "(scope_type = 'global' OR (scope_type = 'repo' AND scope_id = ?))";
+      args.push(repoId);
+    }
+    args.push(safeLimit);
+
+    const rows = this.db
+      .prepare(`
+        SELECT * FROM retrieval_algorithms
+        WHERE status = 'promoted' AND ${scopeSql}
+        ORDER BY
+          CASE scope_type WHEN 'repo' THEN 1 ELSE 2 END ASC,
+          helped_count DESC,
+          version DESC
+        LIMIT ?
+      `)
+      .all(...args) as unknown as RawAlgorithmRow[];
+
+    return rows.map(mapAlgorithmRow);
+  }
+
+  async updateAlgorithmStatus(algoId: number, status: AlgorithmStatus): Promise<void> {
+    const nowIso = new Date().toISOString();
+    const target = await this.getRetrievalAlgorithmById(algoId);
+    if (!target) {
+      throw new Error(`Retrieval algorithm #${algoId} not found.`);
+    }
+
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      if (status === "promoted") {
+        // Supersede any other promoted versions of the same slug
+        this.db
+          .prepare(
+            "UPDATE retrieval_algorithms SET status = 'deprecated', updated_at = ? WHERE slug = ? AND algo_id != ? AND status = 'promoted'"
+          )
+          .run(nowIso, target.slug, algoId);
+      }
+      this.db
+        .prepare("UPDATE retrieval_algorithms SET status = ?, updated_at = ? WHERE algo_id = ?")
+        .run(status, nowIso, algoId);
+      this.db.exec("COMMIT");
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
+    }
+  }
+
+  async recordAlgorithmRun(run: Omit<AlgorithmRunRecord, "run_id">): Promise<number> {
+    const nowIso = run.ts || new Date().toISOString();
+
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const insertRes = this.db
+        .prepare(`
+          INSERT INTO retrieval_algorithm_runs (
+            algo_id, caller_agent_id, repo_id, params_json, watermark_seq,
+            status, error_message, duration_ms, subcall_count,
+            off_context_tokens, return_tokens, estimated_cost_usd,
+            result_preview, feedback, feedback_note, ts
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `)
+        .run(
+          run.algo_id,
+          run.caller_agent_id,
+          run.repo_id ?? null,
+          JSON.stringify(run.params ?? {}),
+          run.watermark_seq,
+          run.status,
+          run.error_message ?? null,
+          run.duration_ms,
+          run.subcall_count,
+          run.off_context_tokens,
+          run.return_tokens,
+          run.estimated_cost_usd,
+          run.result_preview ? run.result_preview.slice(0, 1000) : null,
+          run.feedback ?? null,
+          run.feedback_note ?? null,
+          nowIso
+        );
+
+      const runId = Number(insertRes.lastInsertRowid);
+      const algoRow = this.db
+        .prepare("SELECT * FROM retrieval_algorithms WHERE algo_id = ?")
+        .get(run.algo_id) as RawAlgorithmRow | undefined;
+
+      if (algoRow) {
+        const prevRuns = Number(algoRow.run_count);
+        const nextRuns = prevRuns + 1;
+        const isErr = run.status !== "ok" ? 1 : 0;
+        const nextErrors = Number(algoRow.error_count) + isErr;
+        const avgDuration = (Number(algoRow.avg_duration_ms) * prevRuns + run.duration_ms) / nextRuns;
+        const avgSubcalls = (Number(algoRow.avg_subcalls) * prevRuns + run.subcall_count) / nextRuns;
+        const avgRetTokens =
+          (Number(algoRow.avg_return_tokens) * prevRuns + run.return_tokens) / nextRuns;
+        const avgCost =
+          (Number(algoRow.avg_cost_usd) * prevRuns + run.estimated_cost_usd) / nextRuns;
+
+        const nextStatus = computeNextAlgorithmStatus({
+          status: algoRow.status as AlgorithmStatus,
+          run_count: nextRuns,
+          helped_count: Number(algoRow.helped_count),
+          missed_count: Number(algoRow.missed_count),
+          error_count: nextErrors,
+        });
+
+        this.db
+          .prepare(`
+            UPDATE retrieval_algorithms
+            SET run_count = ?,
+                error_count = ?,
+                avg_duration_ms = ?,
+                avg_subcalls = ?,
+                avg_return_tokens = ?,
+                avg_cost_usd = ?,
+                status = ?,
+                updated_at = ?
+            WHERE algo_id = ?
+          `)
+          .run(
+            nextRuns,
+            nextErrors,
+            avgDuration,
+            avgSubcalls,
+            avgRetTokens,
+            avgCost,
+            nextStatus,
+            nowIso,
+            run.algo_id
+          );
+      }
+
+      this.db.exec("COMMIT");
+      return runId;
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
+    }
+  }
+
+  async recordAlgorithmFeedback(params: {
+    runId: number;
+    feedback: AlgorithmFeedback;
+    note?: string;
+  }): Promise<{ algo: RetrievalAlgorithm; statusChanged: boolean }> {
+    const nowIso = new Date().toISOString();
+
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const runRow = this.db
+        .prepare("SELECT * FROM retrieval_algorithm_runs WHERE run_id = ?")
+        .get(params.runId) as RawAlgorithmRunRow | undefined;
+      if (!runRow) {
+        throw new Error(`Algorithm run #${params.runId} not found.`);
+      }
+
+      const prevFeedback = runRow.feedback as AlgorithmFeedback | null;
+      this.db
+        .prepare(
+          "UPDATE retrieval_algorithm_runs SET feedback = ?, feedback_note = ? WHERE run_id = ?"
+        )
+        .run(params.feedback, params.note ?? runRow.feedback_note ?? null, params.runId);
+
+      const algoRow = this.db
+        .prepare("SELECT * FROM retrieval_algorithms WHERE algo_id = ?")
+        .get(runRow.algo_id) as RawAlgorithmRow | undefined;
+      if (!algoRow) {
+        throw new Error(`Retrieval algorithm #${runRow.algo_id} not found.`);
+      }
+
+      let helped = Number(algoRow.helped_count);
+      let missed = Number(algoRow.missed_count);
+
+      // Adjust counters cleanly if feedback was previously set on this run
+      if (prevFeedback === "helped") helped = Math.max(0, helped - 1);
+      if (prevFeedback === "missed" || prevFeedback === "noisy") missed = Math.max(0, missed - 1);
+
+      if (params.feedback === "helped") helped += 1;
+      if (params.feedback === "missed" || params.feedback === "noisy") missed += 1;
+
+      const prevStatus = algoRow.status as AlgorithmStatus;
+      const nextStatus = computeNextAlgorithmStatus({
+        status: prevStatus,
+        run_count: Number(algoRow.run_count),
+        helped_count: helped,
+        missed_count: missed,
+        error_count: Number(algoRow.error_count),
+      });
+
+      if (nextStatus === "promoted" && prevStatus !== "promoted") {
+        this.db
+          .prepare(
+            "UPDATE retrieval_algorithms SET status = 'deprecated', updated_at = ? WHERE slug = ? AND algo_id != ? AND status = 'promoted'"
+          )
+          .run(nowIso, algoRow.slug, algoRow.algo_id);
+      }
+
+      this.db
+        .prepare(`
+          UPDATE retrieval_algorithms
+          SET helped_count = ?, missed_count = ?, status = ?, updated_at = ?
+          WHERE algo_id = ?
+        `)
+        .run(helped, missed, nextStatus, nowIso, algoRow.algo_id);
+
+      const updatedRow = this.db
+        .prepare("SELECT * FROM retrieval_algorithms WHERE algo_id = ?")
+        .get(algoRow.algo_id) as unknown as RawAlgorithmRow;
+
+      this.db.exec("COMMIT");
+      return {
+        algo: mapAlgorithmRow(updatedRow),
+        statusChanged: nextStatus !== prevStatus,
+      };
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
+    }
+  }
+
+  async listAlgorithmRuns(params: {
+    algoId?: number;
+    slug?: string;
+    feedback?: AlgorithmFeedback;
+    limit?: number;
+  }): Promise<AlgorithmRunRecord[]> {
+    const limit = Math.max(1, Math.min(params.limit ?? 50, 200));
+    const where: string[] = [];
+    const args: SQLInputValue[] = [];
+
+    if (params.algoId !== undefined) {
+      where.push("r.algo_id = ?");
+      args.push(params.algoId);
+    }
+    if (params.slug) {
+      where.push("a.slug = ?");
+      args.push(params.slug);
+    }
+    if (params.feedback) {
+      where.push("r.feedback = ?");
+      args.push(params.feedback);
+    }
+    args.push(limit);
+
+    const rows = this.db
+      .prepare(`
+        SELECT r.*
+        FROM retrieval_algorithm_runs r
+        JOIN retrieval_algorithms a ON a.algo_id = r.algo_id
+        ${where.length ? `WHERE ${where.join(" AND ")}` : ""}
+        ORDER BY r.run_id DESC
+        LIMIT ?
+      `)
+      .all(...args) as unknown as RawAlgorithmRunRow[];
+
+    return rows.map(mapAlgorithmRunRow);
   }
 
   // ============================================================

@@ -5,7 +5,12 @@ import type {
   EpisodeSummary,
   HotCacheEntry,
   MemoryStore,
+  RetrievalAlgorithm,
 } from "../core/index.js";
+import {
+  createEmbeddingProviderFromEnv,
+  type EmbeddingProvider,
+} from "../rlm/index.js";
 
 export type EpisodeSummarizer = (
   events: CanonicalEvent[]
@@ -17,6 +22,7 @@ export interface BackgroundIndexerOptions {
   batchThreshold?: number;
   keepTopKHotCache?: number;
   summarizer?: EpisodeSummarizer;
+  embeddingProvider?: EmbeddingProvider | null;
   l0ContextRepos?: Map<string, string>; // repo_id -> abs repo root for optional .agent-memory/l0-context.md
 }
 
@@ -165,6 +171,7 @@ function estimateTokens(text: string): number {
 export function renderL0Markdown(params: {
   entries: HotCacheEntry[];
   latestEpisode?: EpisodeSummary | null;
+  promotedAlgorithms?: RetrievalAlgorithm[];
   repoId?: string | null;
   branch?: string | null;
   maxTokens?: number;
@@ -238,6 +245,24 @@ export function renderL0Markdown(params: {
       const t = estimateTokens(hl);
       if (used > 0 && used + t > 250) break;
       lines.push(hl);
+      used += t;
+    }
+    lines.push("");
+  }
+
+  // Section 4 (Part 2 Strange Loop): Promoted Retrieval Algorithm Hints (~80 tokens max)
+  if (params.promotedAlgorithms && params.promotedAlgorithms.length > 0) {
+    lines.push("## Verified Retrieval Algorithms (L1.5 — 1-Call Recipes)");
+    let used = 0;
+    for (const algo of params.promotedAlgorithms) {
+      const totalFb = algo.helped_count + algo.missed_count;
+      const pct =
+        totalFb > 0 ? `, ${Math.round((algo.helped_count / totalFb) * 100)}% helpful` : "";
+      const shortIntent = firstSentence(algo.intent_description, 96);
+      const line = `- \`${algo.slug}\` (v${algo.version}${pct}): ${shortIntent}`;
+      const t = estimateTokens(line);
+      if (used > 0 && used + t > 85) break;
+      lines.push(line);
       used += t;
     }
     lines.push("");
@@ -345,6 +370,7 @@ export class BackgroundIndexer {
   private readonly batchThreshold: number;
   private readonly keepTopKHotCache: number;
   private readonly summarizer: EpisodeSummarizer;
+  private embeddingProvider: EmbeddingProvider | null;
   private readonly l0ContextRepos: Map<string, string>;
 
   private readonly pendingCounts = new Map<string, number>();
@@ -356,11 +382,19 @@ export class BackgroundIndexer {
     this.batchThreshold = options.batchThreshold ?? 25;
     this.keepTopKHotCache = options.keepTopKHotCache ?? 15;
     this.summarizer = options.summarizer ?? createSummarizerFromEnv();
+    this.embeddingProvider =
+      options.embeddingProvider !== undefined
+        ? options.embeddingProvider
+        : createEmbeddingProviderFromEnv();
     this.l0ContextRepos = options.l0ContextRepos ?? new Map();
   }
 
   registerL0ContextRepo(repoId: string, repoRoot: string): void {
     this.l0ContextRepos.set(repoId, repoRoot);
+  }
+
+  setEmbeddingProvider(provider: EmbeddingProvider | null): void {
+    this.embeddingProvider = provider;
   }
 
   /**
@@ -417,6 +451,36 @@ export class BackgroundIndexer {
       } else {
         this.resetIdleTimer(sessionId);
       }
+    }
+
+    // 3. Optional async embedding pass for newly committed events (best-effort)
+    if (this.embeddingProvider) {
+      const embeddable = events.filter(
+        (ev) => ev.seq !== undefined && ev.searchable_text.trim().length > 0
+      );
+      if (embeddable.length > 0) {
+        void this.embedEventsBestEffort(embeddable);
+      }
+    }
+  }
+
+  private async embedEventsBestEffort(events: CanonicalEvent[]): Promise<void> {
+    if (!this.embeddingProvider) return;
+    try {
+      const texts = events.map((ev) => {
+        const files = ev.files_touched.length ? ` [files: ${ev.files_touched.join(", ")}]` : "";
+        return `[${ev.event_type}] ${ev.searchable_text}${files}`;
+      });
+      const vectors = await this.embeddingProvider.embed(texts);
+      await this.store.upsertEventVectors(
+        events.map((ev, idx) => ({
+          seq: ev.seq!,
+          model: this.embeddingProvider!.model,
+          vector: vectors[idx]!,
+        }))
+      );
+    } catch {
+      // Never disrupt L2 ingestion if local/remote embedding server is offline
     }
   }
 
@@ -475,6 +539,19 @@ export class BackgroundIndexer {
     };
 
     const episodeId = await this.store.insertEpisodeSummary(episode);
+
+    if (this.embeddingProvider) {
+      try {
+        const [epVec] = await this.embeddingProvider.embed([`${title}\n${summary}`]);
+        if (epVec) {
+          await this.store.upsertEpisodeVectors([
+            { episodeId, model: this.embeddingProvider.model, vector: epVec },
+          ]);
+        }
+      } catch {
+        // Best-effort embedding
+      }
+    }
 
     // Populate file_history_index for every file touched in this episode
     if (repoId && files.length > 0) {
@@ -639,7 +716,14 @@ export class BackgroundIndexer {
   ): Promise<string> {
     const entries = await this.store.getHotCache({ repoId, branch, maxTokens: 750 });
     const latestEpisode = await this.store.getLatestBranchEpisode(repoId, branch);
-    const markdown = renderL0Markdown({ entries, latestEpisode, repoId, branch });
+    const promotedAlgorithms = await this.store.listPromotedAlgorithms(repoId, 4);
+    const markdown = renderL0Markdown({
+      entries,
+      latestEpisode,
+      promotedAlgorithms,
+      repoId,
+      branch,
+    });
     const outDir = path.join(repoRoot, ".agent-memory");
     mkdirSync(outDir, { recursive: true });
     const outFile = path.join(outDir, "l0-context.md");

@@ -396,23 +396,54 @@ Start `memoryd` on each laptop with `--sync-dir /path/to/synced-folder` (synced 
 cd "/Volumes/Work and Projects/Project/Agent Memory"
 npm run typecheck   # Strict TypeScript check
 npm run build       # Compile to dist/ + chmod +x CLI
-npm test            # Run all 10 Vitest suites (29 tests)
+npm test            # Run all 15 Vitest suites (47 tests)
 ```
 
 ### Test Coverage
 - `tests/redactor.test.ts` — Secret pattern detection, `.env` selectivity, recursive `raw_payload` scrubbing.
 - `tests/repo-id.test.ts` — SSH/HTTPS/credentialed git remote normalization, local fallback hash, real git repo detection, file path normalization.
 - `tests/sqlite-store.test.ts` — Idempotent writes, pre-L2 scrubbing in L2 & FTS5, repo scoping, punctuation-safe FTS5 queries, read-only SQL sandbox & attack rejection, batch export.
-- `tests/postgres-store.test.ts` — PostgreSQL DDL verification, pre-L2 scrubbing, `BEGIN READ ONLY` + `statement_timeout` + `agent_reader` RLS enforcement.
+- `tests/postgres-store.test.ts` — PostgreSQL DDL verification (including Part 2 Migration v2 vectors & Strange Loop), pre-L2 scrubbing, `BEGIN READ ONLY` + `statement_timeout` + `agent_reader` RLS enforcement.
 - `tests/invalidation.test.ts` — All 4 L0 invalidation triggers (watched-file, superseding pin, TTL expiry, cold eviction), L1 indexing, `.agent-memory/l0-context.md` generation, and full `rebuildIndex()`.
-- `tests/mcp-tools.test.ts` — Live Streamable HTTP MCP client-server across all 6 tools & L0 resources, Bearer auth, localhost guard, `untrusted_external` notices.
+- `tests/mcp-tools.test.ts` — Live Streamable HTTP MCP client-server across all 12 tools (6 Part 1 + 6 Part 2) & L0 resources, Bearer auth, localhost guard, `untrusted_external` notices.
 - `tests/harvesters.test.ts` — Claude Code, Codex, Pi CLI, Pi Roam (`search.sqlite`), Copilot, Antigravity (64-bit nanosecond timestamps), and Git commit observer/hook installer.
 - `tests/sync.test.ts` — Multi-machine JSONL segment mirroring & conflict-free peer ingestion.
 - `tests/cli-stdio.test.ts` — Real `StdioClientTransport` against compiled `agent-mem mcp-stdio`, plus CLI `l0`, `search`, `export`, `import`, `rebuild-index`, `status`.
 - `tests/cross-agent-e2e.test.ts` — Full multi-agent daily handoff acceptance test (Claude Code → GitHub Copilot → Codex audit).
+- `tests/embeddings.test.ts` — Float32 BLOB round-trip, cosine & recency-weighted scoring, `events_vec` / `episodes_vec` backfill, offline fallback.
+- `tests/rlm-repl.test.ts` — Sandbox escape prevention, hard CPU timeout kill + state rollback, 3-turn stateful flow, 8 KB root cap, `Promise.all` semaphore map-reduce, watermark clamping.
+- `tests/retrieval-algorithms.test.ts` — Seed recipes, static safety validation, lifecycle auto-promote/demote + L0 hints, recursion cap (`maxRecursionDepth = 3`), leak-free `v1 → v2` replay eval.
+- `tests/part2-transfer-e2e.test.ts` — End-to-end >50K off-context → <2K root convention transfer, stateful pos/neg contrast, Claude → Copilot Strange Loop reuse + replay eval + REST + CLI.
+- `tests/providers.test.ts` — All 13 local & closed-source provider presets, `<think>` stripping, native Anthropic Messages API + JSON repair retry, persistent profiles, and live daemon hot-swapping.
 
 ### Troubleshooting
 - **After code changes:** Run `npm run build` and restart the daemon with `launchctl kickstart -k gui/$(id -u)/com.agent-memory.memoryd`.
 - **Rebuild L1 indexes anytime:** Run `agent-mem rebuild-index` (L2 is never modified).
 - **Inspect daemon logs:** `tail -n 50 ~/.agent-memory/memoryd.err.log`.
 - **Enable optional LLM L1 summarization:** Add `AGENT_MEMORY_SUMMARIZER_URL` (e.g., `http://127.0.0.1:1234/v1/chat/completions`) and `AGENT_MEMORY_SUMMARIZER_MODEL` to `EnvironmentVariables` in `~/Library/LaunchAgents/com.agent-memory.memoryd.plist`, then restart the LaunchAgent.
+
+---
+
+## 12. Part 2 — RLM Sandbox, Hybrid Vectors, Strange Loop & Multi-Provider Switching
+
+Part 2 (`packages/rlm/`, Migration v2 in `packages/core/`, 6 new MCP tools, REST endpoints, and CLI commands) builds directly on Part 1 without breaking zero-dependency local startup:
+
+### Implemented Capabilities
+1. **Hybrid Semantic Vector Search (`events_vec`, `episodes_vec`, `memory_vec_search`):**
+   - Stores L2-normalized `Float32Array` vectors in SQLite BLOBs (optional `sqlite-vec` extension via `AGENT_MEMORY_SQLITE_VEC_PATH`) and PostgreSQL (`BYTEA` + optional `pgvector`).
+   - Supports recency-weighted cosine scoring and automatic background embedding of new events/episodes + `agent-mem embed-backfill`.
+2. **Stateful Off-Context JS REPL + Parallel Sub-Model Map-Reduce (`memory_rlm_execute`):**
+   - Isolated `node:worker_threads` + `node:vm` sandbox (`codeGeneration: { strings: false, wasm: false }`, blocked dynamic `import()`, VM-realm JSON-RPC bridge, V8 heap limits, hard timeout with transactional state rollback).
+   - Persistent per-session `state` (LRU 32 sessions, 30 min TTL, 32 MB cap) + `threads.query/search/vecSearch/readRange/describe`, parallel `infer.run()` (semaphore + sub-call/char/cost caps + prompt-injection guard + JSON Schema repair retry + `<think>` stripping), `algos.*`, and `utils.*`.
+   - Hard 8 KB return cap protects the main coding agent's context window.
+3. **Strange-Loop Retrieval Algorithm Memory (L1.5 — `memory_algo_search`, `memory_algo_run`, `memory_algo_save`, `memory_algo_feedback`):**
+   - Parameterized JS retrieval recipes versioned (`v1 → v2 → v3`) with L2 provenance logging, empirical fitness counters, automatic `candidate → verified → promoted / deprecated` lifecycle, 1-line L0 hints (~80 tokens) for promoted recipes, 4 built-in seed recipes, and leak-free watermark-clamped closed-loop replay evaluation (`agent-mem algo eval <slug> --compare v1,v2 --promote`).
+4. **Universal Multi-Provider Registry & Live Hot-Swapping (`packages/rlm/providers.ts`):**
+   - Supports **13 local & closed-source providers**: `lmstudio`, `ollama`, `openai`, `gemini`, `anthropic` (native Messages API `/v1/messages`), `openrouter`, `groq`, `mistral`, `deepseek`, `xai`, `voyage`, `litellm`, `openai-compatible`, plus `none` (offline).
+   - `rlm` and `embed` roles are completely independent — each can use a different provider, endpoint, and API key env var (`--api-key-env`).
+   - Persists active config & named profiles in `~/.agent-memory/config.json` (`0600`) and hot-swaps the running `memoryd` live without restart via `agent-mem provider use|profile|list|test` or `POST /providers/switch`.
+   - **Active local profile (`local-gemma4`):** `google/gemma-4-12b-qat` (RLM) + `text-embedding-qwen3-embedding-4b` (Embeddings) on LM Studio (`127.0.0.1:1234/v1`).
+
+### Future Roadmap Ideas
+- **Codex CLI Subscription Provider (`codex-cli`) for RLM:** Add a `codex-cli` sub-model adapter spawning `codex exec --ephemeral --sandbox read-only --no-subagents --skip-git-repo-check --output-schema <file> -o <file> [-m <model>]` so RLM sub-calls can run using the logged-in Codex CLI subscription (no `OPENAI_API_KEY` required, `--ephemeral` prevents passive Codex harvester self-echo loops) while independently pairing with any other provider/API key (or local LM Studio) for embeddings.
+- **OpenAI Responses API (`openai-responses` / `openai-codex`):** Add a native `POST /v1/responses` sub-model adapter for API-key-backed OpenAI Codex models (`gpt-5.x-codex`, `codex-mini-latest`).

@@ -1,4 +1,6 @@
 export * from "./types.js";
+export * from "./vectors.js";
+export * from "./algo-fitness.js";
 export * from "./redactor.js";
 export * from "./repo-id.js";
 export * from "./sql-guard.js";
